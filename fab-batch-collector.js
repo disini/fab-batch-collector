@@ -1,5 +1,5 @@
 /**
- * Fab Batch Collector v2.3.0 — unofficial, experimental
+ * Fab Batch Collector v2.3.1 — unofficial, experimental
  * https://github.com/disini/fab-batch-collector
  * Adapted from Bathur's Fab Batch Add Enhanced:
  * https://gist.github.com/Bathur/4cc1ab17a2b09e706485eb95307ac73f
@@ -9,7 +9,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '2.3.0';
+  const VERSION = '2.3.1';
   const PREFIX = '[FabCollector]';
   const HISTORY_KEY = 'fab-batch-collector-v2.1-history';
   const V2_KEY = 'fab-batch-collector-v2';
@@ -28,6 +28,7 @@
   }
   // Remove our own old panel, if a prior version had one.
   document.getElementById('fab-collector-v23-panel')?.remove();
+  document.getElementById('fab-collector-v231-panel')?.remove();
 
   const state = {
     version: VERSION, running: false, paused: false, stop: false,
@@ -156,13 +157,79 @@
     }
     return { offer: null, reason: reasons.join(' | ') };
   }
-  function classifySpecial(listing) {
-    // Diagnostic only. Never submit a guessed Offer ID for CC-BY or unknown licenses.
-    const terms = [listing?.licenseType, listing?.license?.name, listing?.license?.slug,
-      listing?.licenseTerms, listing?.license, listing?.licenseName]
-      .filter(v => typeof v === 'string').join(' ').toLowerCase();
-    if (/creative.?commons|cc[-_ ]?by|attribution/i.test(terms)) return 'possible CC-BY';
-    return 'unknown or non-Standard';
+  // Fab Standard has two paid/free tier choices (personal/professional).
+  // CC-BY is a separate license with no Standard tier.
+  const CC_BY = /(?:^|[^a-z])cc[-_ ]?by(?:[-_ ]?4(?:\.0)?)?(?:$|[^a-z0-9])|creative\s+commons\s*(?:attribution|\(cc[-_ ]?by\))/i;
+  function ccByEvidence(listing, doc) {
+    const direct = [
+      listing?.licenseType, listing?.licenseTerms, listing?.licenseName,
+      listing?.licenseSlug, listing?.license?.name, listing?.license?.slug,
+      ...(Array.isArray(listing?.licenses) ? listing.licenses.flatMap(l => [l?.name, l?.slug]) : [])
+    ].filter(v => typeof v === 'string');
+    if (direct.some(x => CC_BY.test(x))) return 'listing license metadata';
+    // Check a real license hyperlink, never an arbitrary description string.
+    if (doc && [...doc.querySelectorAll('a[href]')].some(a => {
+      let u;
+      try { u = new URL(a.href, location.origin); } catch { return false; }
+      return /^creativecommons\.org$/i.test(u.hostname) && /^\/licenses\/by\//i.test(u.pathname);
+    })) return 'Creative Commons attribution license link';
+    return null;
+  }
+  function classifySpecial(listing, doc) {
+    return ccByEvidence(listing, doc) ? 'CC-BY' : 'unknown or non-Standard';
+  }
+
+  function isFreePrice(o) {
+    return o && o.price === 0 &&
+      (o.discountedPrice == null || o.discountedPrice === 0);
+  }
+  function selectCcByOffer(info, listing, doc, apiListing) {
+    const evidence = ccByEvidence(listing, doc) || ccByEvidence(apiListing);
+    if (!evidence) return { offer: null, reason: 'CC-BY not confirmed by license metadata/link' };
+    const offers = Array.isArray(info?.offers) ? info.offers : [];
+    const free = [...new Map(offers.filter(o =>
+      isFreePrice(o) && typeof o?.offerId === 'string' && o.offerId
+    ).map(o => [o.offerId, o])).values()];
+    // The API license object, if present, has the strongest evidence of identity.
+    const licenses = [...(Array.isArray(listing?.licenses) ? listing.licenses : []),
+      ...(Array.isArray(apiListing?.licenses) ? apiListing.licenses : [])];
+    const ccIds = [...new Set(licenses.filter(l =>
+      CC_BY.test(`${l?.slug || ''} ${l?.name || ''}`) && typeof l.offerId === 'string'
+    ).map(l => l.offerId))];
+    if (ccIds.length === 1) {
+      const matching = free.filter(o => o.offerId === ccIds[0]);
+      if (matching.length === 1) return { offer: matching[0], tier: 'cc-by', evidence };
+      return { offer: null, reason: 'CC-BY license offer not confirmed free' };
+    }
+    if (ccIds.length > 1) return { offer: null, reason: 'Several CC-BY license offer IDs' };
+    // When Fab does not expose a license->offer mapping, only use an
+    // unambiguous SINGLE free offer on an explicitly CC-BY listing.
+    if (free.length === 1 && offers.length === 1)
+      return { offer: free[0], tier: 'cc-by', evidence: `${evidence}; sole offer` };
+    return { offer: null, reason: `CC-BY confirmed, but ${free.length}/${offers.length} offers are not unambiguous` };
+  }
+  async function readListingApi(id) {
+    // Used only when the HTML does not provide enough CC-BY license information.
+    const r = await request(`/i/listings/${id}`, {
+      headers: { Accept: 'application/json' }
+    });
+    const j = await r.json();
+    return j?.listing || j;
+  }
+  async function ownershipState(id) {
+    // Optional pre-check to avoid resubmitting an item manually saved to My Library.
+    try {
+      const r = await request(`/i/users/me/listings-states?listing_ids=${encodeURIComponent(id)}`,
+        { headers: { Accept: 'application/json' } });
+      const json = await r.json();
+      const a = Array.isArray(json) ? json : Array.isArray(json?.results) ? json.results : [];
+      const entry = a.find(x => x?.uid === id || x?.listingId === id || x?.listingUid === id);
+      return !!(entry?.acquired || entry?.entitlementId);
+    } catch (e) {
+      if (state.stop) throw e;
+      // This endpoint is undocumented; failure does not authorize assuming owned.
+      return false;
+    }
   }
   function safeDiagnostic(item, listing, licenses, note) {
     const result = { id: item.id, name: item.name, reason: note,
@@ -181,13 +248,30 @@
       request(item.url, { headers: { Accept: 'text/html' } }),
       request(`/i/listings/${item.id}/prices-infos`, { headers: { Accept: 'application/json' } })
     ]);
-    const listing = listingData(await pageRes.text(), item.id);
+    const html = await pageRes.text();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const listing = listingData(html, item.id);
     const licenses = Array.isArray(listing.licenses) ? listing.licenses : [];
     const priceInfo = await priceRes.json();
-    const selected = selectStandardOffer(priceInfo, licenses, opt.tier, opt.fallbackToPersonal);
+    let selected = selectStandardOffer(priceInfo, licenses, opt.tier, opt.fallbackToPersonal);
+    let ccListing = null;
+    if (!selected.offer) {
+      // CC-BY is a separate Fab license, not a Personal/Professional tier.
+      // Query listing metadata once if the embedded data is insufficient.
+      let cc = selectCcByOffer(priceInfo, listing, doc, null);
+      if (!cc.offer) {
+        try { ccListing = await readListingApi(item.id); }
+        catch (e) { if (state.stop) throw e; }
+        cc = selectCcByOffer(priceInfo, listing, doc, ccListing);
+      }
+      if (cc.offer) selected = cc;
+      else selected = { offer: null, reason: `${selected.reason}; ${cc.reason}` };
+    }
     if (!selected.offer) {
       const diag = safeDiagnostic(item, listing, licenses,
-        selected.reason || 'No safely matching free Standard offer');
+        selected.reason || 'No safely matching free offer');
+      diag.kind = classifySpecial(listing, doc) === 'CC-BY' ||
+        classifySpecial(ccListing) === 'CC-BY' ? 'CC-BY' : diag.kind;
       state.skipped++;
       if (!opt.dryRun) record(item, 'skipped', `${diag.reason}; ${diag.kind}`);
       warn('Skipped (manual review):', item.name, diag.reason, `(${diag.kind})`);
@@ -199,6 +283,12 @@
       return 'dryRun';
     }
     if (state.stop) return 'stopped';
+    if (await ownershipState(item.id)) {
+      state.already++;
+      record(item, 'already', 'Ownership endpoint confirms acquired', selected.tier);
+      log('Already in My Library:', item.name);
+      return 'already';
+    }
     const token = csrf();
     if (!token) { state.stop = true; throw Error('fab_csrftoken missing'); }
     const form = new FormData();
@@ -215,8 +305,11 @@
       return 'already';
     }
     state.accepted++;
-    record(item, 'accepted', 'HTTP success; confirm in My Library', selected.tier);
-    log('Server accepted:', item.name, `[${selected.tier}]`, '(verify in My Library)');
+    record(item, 'accepted', selected.tier === 'cc-by'
+      ? 'HTTP success; CC-BY attribution required; confirm in My Library'
+      : 'HTTP success; confirm in My Library', selected.tier);
+    log('Server accepted:', item.name, `[${selected.tier}]`,
+      selected.tier === 'cc-by' ? '(attribution required; verify in My Library)' : '(verify in My Library)');
     return 'accepted';
   }
 
@@ -337,7 +430,7 @@
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)],
       { type: 'application/json' }));
     const a = document.createElement('a');
-    a.href = url; a.download = 'fab-collector-v2.3-history.json'; a.click();
+    a.href = url; a.download = 'fab-collector-v2.3.1-history.json'; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
   function resetSession() {
@@ -371,7 +464,7 @@
   function showPanel() {
     if (panel?.isConnected) { panel.hidden = false; refreshPanel(); return; }
     panel = document.createElement('div');
-    panel.id = 'fab-collector-v23-panel';
+    panel.id = 'fab-collector-v231-panel';
     panel.style.cssText = [
       'position:fixed','right:16px','bottom:16px','width:290px','max-width:calc(100vw - 32px)',
       'padding:12px','border-radius:10px','z-index:2147483646','background:#19202b',
