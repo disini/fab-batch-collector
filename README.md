@@ -1,155 +1,262 @@
-# Fab Batch Collector v2.6.0
+# Fab Batch Collector v2.7.8
 
-An **unofficial, experimental** browser-console helper to collect eligible free assets from [Fab](https://www.fab.com/). Supports ordinary listings and **free Bundles** with separate handling.
+An **unofficial, experimental** browser-console tool for collecting eligible free Fab assets. The same **Claim batch** action can scan both ordinary `/listings/` results and `/bundles/` results.
 
-> **Important: Bundles cannot go directly into My Library from the search page.** Fab requires a checkout, **even for free Bundles**. This version automatically finds suitable Bundle licenses and stages strictly verified zero-cost entries in the Fab cart. **You must review the final total, accept the relevant terms, and finish checkout yourself.** The script never places an order or completes a payment automatically. After checkout, bundle contents (not the Bundle tile itself) appear individually in My Library.
->
-> This tool uses undocumented, unstable internal Fab endpoints and is not affiliated with Epic Games. The live Bundle workflow is **not yet verified on a signed-in account**; local tests use mocked responses. Start with one Bundle and keep your cart empty.
+> **Experimental warning:** The unified Bundle checkout runner has passed only offline browser simulations, **not a real multi-Bundle checkout on Fab**. The Fab website, checkout state, purchase terms and internal endpoints may change. Test **one free Bundle** first. A free checkout is still an account/order action. The script never submits a nonzero or unverifiable price, and does not solve or bypass CAPTCHA or account verification.
 
-## What's new in v2.6
+## v2.7.8 — Automatically close a verified Bundle runner popup
 
-- **Bundle discovery:** `/listings/{id}` and `/bundles/{id}` are discovered in the same results page.
-- **Free Bundle staging:** tries `GET /i/bundles/{id}` for licenses, then `POST /i/cart/items` using the selected `listingLicenseId`. No order is placed.
-- **Free tier policy:** Professional first when the Bundle API presents it as free; Personal fallback when Professional is unavailable or the **cart's actual price** is nonzero. Never assume the search result's "From Free" applies to every tier.
-- **Cart price safeguard:** reads `GET /i/cart` immediately after staging. A charged **newly added** line is removed, then a lower eligible free tier may be tried. Unknown prices/unknown cart line IDs halt processing for manual review.
-- **Existing-cart protection:** refuses to stage bundles into a cart that was not empty before the run. Does not delete pre-existing cart items or clear the cart.
-- **Uncertain write safety:** failed/lost cart POST responses are recorded as `cart_uncertain`; they are **never automatically retried**.
-- **Dedicated statuses:** `carted` (awaiting checkout) and `verified` (all contained listing IDs are reported owned) are distinct from `accepted` (ordinary listing HTTP success).
-- **Checkout controls:** **Check cart**, **Review cart / checkout**, and **Verify Bundles** buttons in the panel.
-- **Preserved v2.5 features:** 1–99999 batch quantity, pause/stop/resume, GET retry and proxy/network recovery, local history, JSON/CSV export, and Professional → Personal → CC-BY handling for ordinary listings.
+**Observed on Fab:** After adding *Crimson Free Plugins Bundle*, the official detail window displayed **Saved in My Library**, but v2.7.7 could still report `checkout_uncertain` and leave the child window open. The exact Bundle-level saved indicator is stronger evidence than unchanged `7/7` pre-owned children; a delay or human CAPTCHA can also consume the previous verification timer.
 
-## Installation
+- **Reliable direct status:** Detect the exact **Saved in My Library** label in the Bundle's purchase sidebar even when Fab renders it as static text instead of a clickable button. The detector rejects child-card labels, other search-result cards, the "Some items are already saved" banner, and any page that still visibly offers **Buy now**.
+- **Automatic cleanup:** Reuse one script-created popup for every Bundle in a batch. After the last resource finishes and no manual review is needed, close that popup automatically. If the browser prevents `window.close()`, keep the reference for reuse instead of losing track of the still-open window.
+- **Late success after uncertain:** If the post-submit result remains uncertain, observe the *same* Bundle's official page read-only for up to two minutes. If Fab subsequently shows the product's saved state, reconcile the record to `verified` and close the popup. Otherwise leave it open for inspection; **never submit the order twice**.
+- **After reloading:** If a Bundle previously had `checkout_uncertain` but its *specific search card* now explicitly shows **Saved in My Library**, safely update the local history from that official state without another checkout.
+- **CAPTCHA time accounting:** Human verification time is excluded from the post-submit ownership-verification timeout. Completion of a visible challenge alone is still not proof of acquisition.
+- **Tests:** 61 offline DOM/browser simulations, including static saved badges, delayed confirmation, popup closure, history reconciliation, and pre-existing paid/unknown-price/duplicate-submit protection. Live Fab behavior remains unverified by the tests.
 
-1. Complete or stop any currently running collector task. Refresh the [Fab website](https://www.fab.com/search?is_free=1) and sign in.
-2. Open Chrome **F12 → Console**.
-3. Paste all of `fab-batch-collector.js` and press Enter.
-4. The **Fab Batch Collector v2.6.0** panel should appear. The script does not submit anything on load.
+**Usage:** Replace `fab-batch-collector.js`, refresh the Fab search page, and paste the new script. Keep a legitimate `checkout_uncertain` history until the official Bundle-level saved label or your Fab/Epic order history resolves it. Existing already-open windows from older script sessions may need to be closed manually.
 
-## Your first Bundle test
+## v2.7.7 — Fix no-selector free checkout fallback (Crimson), saved-batch resume and uncertain orders
 
-**Please test with one Bundle and an empty Fab cart.** If you already have items in your cart, finish or manually manage that cart first; the tool will not clear it.
+**Observed issue:** For `Crimson Free Plugins Bundle`, Fab opened the official checkout showing **"This is free" / ¥0** and a single **Add to library** button, but the checkout used the **Personal** offer while the Collector preferred **Professional**. The Bundle page offered a generic **Free** label without a Personal/Professional selector. v2.7.6 rejected this safe, explicitly permitted fallback before any checkout submission.
 
-1. Navigate to a Fab free-assets search result containing a `/bundles/` card.
-2. Click **Preview**. You should see separate counts for listings and bundles.
-3. Test without changing your account:
+- **Guarded Personal fallback:** When both Professional **and** Personal offers are individually confirmed free in Fab's own metadata, and **no license selector** is available in the actual Bundle page, the collector may accept Fab's Personal checkout offer **only when `fallbackToPersonal:true`** (the existing default). It records an explicit warning (`bundle-free-personal-fallback`). A checkout for an unknown offer or charged amount is always blocked.
+- **Do not downgrade a selected license silently:** If an actual dropdown was used to select Professional and the checkout unexpectedly displays Personal, the collector still stops for review. It also refuses Personal when `fallbackToPersonal:false`.
+- **Final verification unchanged:** Explicit free text, all displayed currency amounts zero, exact unique offer-ID match, post-CAPTCHA recheck, write-ahead `checkout_pending`, one and only one click, and post-click verification remain mandatory. No submitted or uncertain checkout is retried automatically.
+- **Bake to Root is a different problem:** Its saved `checkout_uncertain` history means an earlier order may have been submitted. v2.7.7 does **not** discard this guard. Check Fab/Epic order history first. Only after confirming there was no purchase, use:
 
-   ```javascript
-   fabCollector.start({ limit: 1, dryRun: true, includeBundles: true });
-   ```
+```js
+fabCollector.approveBundleRetry(
+  'eef7ba96-0e32-4e17-9525-a24ae936ab7a',
+  {confirmedNotPurchased:true}
+);
+```
 
-   If listings precede bundles in the current results, the first item might be a listing. For a Bundle-only test, open a search/filter that shows bundles, or run `fabCollector.bundleReport()` to see available Bundle links.
+  This releases **only that Bundle** for one future safeguarded attempt; it does **not** click checkout immediately. A prior finished-but-stopped checkpoint can still prevent starting a new batch. Inspect `fabCollector.savedBatch()` and use `fabCollector.discardSavedCheckpoint()` **only after reviewing** its status (this leaves claim history untouched). `fabCollector.bundleAudit()` now includes an explicit `nextAction` for each blocked Bundle.
 
-4. On a Bundle-only results page, use **Claim batch** with quantity `1`. Tick **Include free Bundles (cart only)**. The confirmation clearly states that bundles go into the cart **not the library**.
-5. Watch for **BUNDLE ADDED TO CART**, not **Server accepted / library**. Click **Check cart** to verify the cart's current line prices.
-6. Click **Review cart / checkout**. The script opens the official `/cart` page only after a fresh cart read shows all reported line prices as zero. **Double-check Fab's own total and license details** before continuing. Any nonzero total means **do not place the order**.
-7. Complete Fab's own checkout and any EULA/account verification yourself. The script does **not** auto-click checkout or bypass challenges.
-8. Return to the results page, refresh, load the script again, and click **Verify Bundles**. The tool checks each Bundle's member listing ownership statuses. An API limitation or incomplete ownership result remains unverified.
+- **Resume pre-submit reviews:** Older checkpoints could incorrectly mark a `needs_review` Bundle as completed even though no checkout had been sent. `Resume saved batch` now requeues just these safely pre-submit review records. It **never** requeues `checkout_uncertain` or `checkout_pending`.
+- **Regression tests:** Simulated no-selector + two free tiers + Personal-only Checkout; disabled fallback; explicit selector mismatch; paid/unknown Checkout; and uncertain history. These are **offline** browser mocks, not a test against a signed-in Fab account.
 
-> A "carted" history entry is not ownership. It may remain pending if the cart is abandoned, cleared, or checkout fails.
+## v2.7.6 — Separate Bundle checkout from child asset entitlements
 
-## Batch controls
+**Root cause, demonstrated in the user's v2.7.5 Console:** `Crimson Free Plugins Bundle` showed `7/7` child assets owned, but the Fab search card still offered `Buy now` instead of `Saved in My Library`. The prior code wrongly reported the entire Bundle as owned. `Bake to Root and Ryan Picker Page Bundle` had `checkout_uncertain` history, so the existing anti-double-submit guard blocked it from being automatically retried.
 
-The **Batch quantity (1–99999)** field limits the number of items checked in the run, including both ordinary listings and Bundles. It does **not** guarantee the number acquired.
+- **Bundle identity matters:** Owning the children individually is **not proof that the Bundle product was purchased**. The Collector now uses an explicit Bundle-level saved indicator (only from that exact search card or a non-ambiguous product-level action) to classify a Bundle as `already`. A `7/7` child ownership result by itself no longer suppresses zero-price checkout.
+- **Legacy history migration:** Old `verified` records whose notes only say all child assets were owned are downgraded to `needs_review` (including the v2.7.5 `7/7` false-positive). Genuine direct Bundle-saved records are retained. The original history entries' last note is kept in the migration note.
+- **More honest post-submit verification:** A previously full set of children cannot be credited as a newly successful Bundle checkout. The checker looks for a Bundle-level saved state, a confirmed checkout-success message plus all child entitlements, or newly granted child entitlements. Otherwise it records `checkout_uncertain`, **not** a verified success.
+- **No automatic replay of uncertain orders:** Existing `checkout_pending` / `checkout_uncertain` records remain blocked, and the script does not clear them on upgrade. A user may explicitly release exactly one Bundle after confirming in Fab/Epic order history that the earlier order **did not** complete:
 
-- **Include free Bundles (cart only)**: selected by default. Uncheck to run the old listing-only collection workflow.
-- **Auto-scroll**: discovers additional results where Fab exposes them through scrolling.
-- **Claim batch**: submits listing library requests and stages eligible free Bundles in the cart. As always, you must confirm the batch before starting.
-- **Pause / Resume / Stop**: controls further queue work. An in-flight request may finish.
-- **Check now**: checks connectivity when a GET is waiting for recovery.
-- **Retry failed**: checks eligible failed results; does not retry `uncertain` or `cart_uncertain` writes.
+```javascript
+fabCollector.approveBundleRetry(
+  'eef7ba96-0e32-4e17-9525-a24ae936ab7a',
+  { confirmedNotPurchased: true }
+);
+```
 
-The script limits one cart staging session to **40 Bundles**. To stage more, finish checkout, refresh the Fab page, reload the script, and start another batch. The session cart baseline must be empty before staging.
+This command **changes only the recorded state to `needs_review`**, and does not submit a checkout. Then start a small new batch (or resume an appropriate pre-submit checkpoint). If a stale checkpoint represents a finished review-only run, inspect `fabCollector.savedBatch()` and discard it explicitly before a new batch; discarding a checkpoint **never deletes claim history**. Do **not** run `approveBundleRetry` unless you checked order history; an unmarked search card by itself is not definitive proof that no prior checkout succeeded.
 
-## Console API
+```javascript
+fabCollector.bundleAudit();
+fabCollector.savedBatch();
+// If the old checkpoint is no longer useful, manually discard it:
+// fabCollector.discardSavedCheckpoint();
+fabCollector.start({limit:2,onlyBundles:true,includeBundles:true,autoScroll:false,
+  tier:'professional',fallbackToPersonal:true,retrySkipped:true,retryFailed:true});
+```
+
+- Preserves the existing v2.7.4 checkpoint storage key and supports checkpoints from **v2.7.4 and v2.7.5**.
+- Retains the strict **free license → exact offer ID → ¥0 Checkout → single click**, CAPTCHA human verification, and error log protections.
+- **57 offline simulations pass; no live Fab order was submitted by the tests.** Fab may not expose a distinct purchase confirmation in the browser; if confirmation remains ambiguous, the program deliberately reports `checkout_uncertain` rather than claiming success.
+
+## v2.7.5 — Fix "0 inspected" despite visible, unclaimed Bundles
+
+- **Root cause:** prior versions excluded Bundles whose *stored* history said `verified` or `already` before checking their live ownership. In addition, an in-memory `processedThisSession` set could suppress retries after a completed run. The result could be `Bundle runner opened` immediately followed by `Finished: inspected: 0` on a page showing four Bundles.
+- **Fix:** each NEW batch now clears the previous run's volatile processed-ID set, while retaining **all durable claim history and checkpoints**. Previously `verified` / `already` Bundles are eligible for fresh verification, subject to the v2.7.6 Bundle-level evidence and anti-duplicate safeguards.
+- **No duplicate checkout:** any record marked `checkout_pending`, `checkout_uncertain`, `uncertain`, `cart_uncertain`, or `carted` is **not automatically resubmitted**. Use My Library to resolve the status. Existing zero-total / correct-offer / CAPTCHA safeguards remain unchanged.
+- **Clear diagnostics:** `fabCollector.bundleAudit()` prints each observed Bundle's last saved status, whether it can be inspected, and the exact reason when it cannot. `fabCollector.bundleReport()` also shows eligibility. When a batch processes **zero items**, the Console displays the exclusion reasons instead of silently returning success.
+- **Prioritize likely unfinished cards:** `Test Bundle ×1` examines search cards lacking "Saved in My Library" first, but the card label is **only a scheduling hint**; confirmed ownership still comes from the entitlement endpoint.
+- **Safer ownership:** if Fab's member ownership endpoint cannot answer conclusively, the script does not advance to checkout. It pauses for review.
+- **Checkpoint-compatible upgrade:** the v2.7.4 localStorage checkpoint key is intentionally preserved, and saved v2.7.4 queues/phases are migrated without dropping progress or replaying uncertain submissions.
+- **44 offline tests passed.** Live Fab checkout remains unverified. The bug fix ensures tasks are inspected rather than silently skipped; it does not guarantee the site's checkout succeeds.
+
+### Diagnose the four Bundles shown in your screenshots
+
+```javascript
+fabCollector.bundleAudit();   // Saved status + exactly why each Bundle is blocked or eligible
+fabCollector.savedBatch();    // If non-null, use Resume saved batch instead of starting a new run
+fabCollector.start({ limit: 2, onlyBundles: true, includeBundles: true, autoScroll: false,
+  tier: 'professional', fallbackToPersonal: true, retrySkipped: true, retryFailed: true });
+```
+
+**Important:** Never delete `checkout_uncertain` or `checkout_pending` history just to force another click. If a saved checkpoint exists, resume it; discard only an explicitly inspected pre-submit checkpoint that is no longer useful. The runner may remain open for manual review when a paid, unknown-price, conflicting direct Bundle-saved status or CAPTCHA condition is encountered.
+
+## v2.7.4 — Human CAPTCHA wait, safe auto-resume and durable checkpoints
+
+- **Passive challenge detection:** inspect the Bundle runner and reachable same-origin Checkout documents for a visible, active hCaptcha/reCAPTCHA challenge. Hidden background widgets do not count as active challenges. No CAPTCHA images are classified, no challenge elements are clicked and no verification tokens are manipulated.
+- **Pause automatically:** when human verification appears during license selection, checkout loading, immediately before submitting, or after submission, display **CAPTCHA — Complete human verification in the Bundle runner**. Keep the runner visible; do not advance the queue while a challenge is present.
+- **Continue automatically in the SAME live page session:** after you manually finish the challenge and its visible UI disappears for a short stabilization interval, the script continues without clicking **Resume**. Before a new zero-price checkout click it **rechecks the currently selected offer ID, free message and final zero amount**. If the conditions changed, it stops and does not submit.
+- **After-submit challenge:** if the official checkout button has already been clicked, **never click it again**. Continue only with ownership verification. Without confirmed entitlements, mark `checkout_uncertain`, stop and request manual review.
+- **Write-ahead persistence:** each resource's processing stage is saved in `localStorage` before checkout submission, including ordinary Listing POSTs. A refresh while submitting invokes **ownership-only recovery**, never a replay of an uncertain POST. Incomplete, pre-submit work can be re-inspected.
+- **Saved queue and options:** processing progress, discovered resource IDs, completed IDs, batch options and current stage persist in `fab-batch-collector-v2.7.4-checkpoint`. The existing `fab-batch-collector-v2.1-history` key is preserved. Use **Resume saved batch** after a refresh or browser restart; the Console script itself must be loaded again first. This manual restart is distinct from automatic continuation after human CAPTCHA verification in the same session.
+- **Safety controls:** **Claim batch** refuses to overwrite an unfinished checkpoint. Use **Resume saved batch** to continue it or **Discard saved checkpoint** to intentionally start fresh; discarding does **not** remove claim history or uncertain-result records.
+- **Diagnostics:** new **Export diagnostics** button, `fabCollector.eventLog()`, `fabCollector.savedBatch()`, and `fabCollector.downloadDiagnostics()` record bounded, timestamped challenge, recovery, checkpoint and error events. No cookies or CAPTCHA tokens are saved in these records.
+- **36 offline browser simulations pass** (including CAPTCHA before/after submit, auto-continuation, stop, reload recovery, POST deduplication, amount change and paid-license safeguards). This does **not** establish live hCaptcha compatibility.
+
+### What happens during an actual hCaptcha
+
+1. Keep the Bundle runner window open and complete Fab's CAPTCHA yourself. The Collector will **not** solve or bypass it.
+2. The panel shows a yellow CAPTCHA warning while the challenge is visible. You do not have to press Resume after solving it **as long as the script and runner remain open**.
+3. If the main page is refreshed or closed, paste the script into the Console again and click **Resume saved batch**. Resume after reload requires this single explicit click; the script never silently submits a new order on load.
+4. If an order submission has already begun, resume verifies entitlements only. Any unconfirmed result is marked uncertain and is **not** counted as claimed or automatically resubmitted.
+5. If the challenge frame stays visible, the task keeps waiting until you solve it or click **Stop**. Closing/dismissing a challenge is not itself proof of a successful purchase.
+
+## v2.7.3 — Fix the custom license option click
+
+- **Fix for Bake to Root and Ryan Picker Page Bundle:** the Personal license text contains an eligibility rule such as `not more than $100k of revenue`. Previous versions interpreted `$100k` as a paid price, even though the actual Personal price was **Free**.
+- Inspect the **individual Personal or Professional option card**, not the entire dropdown. A paid Professional sibling (e.g. **¥8,839**) must not contaminate the Personal price check.
+- Find the exact visible license heading and its own **Free** price; click the corresponding radio control (including when it is a sibling of the text). Wait for the closed selector to confirm the chosen license before Buy now.
+- If Professional and Personal are both free, select Professional. If Professional costs money but Personal is free, select Personal. A conflicting price or uncertain selection still stops before checkout.
+- All existing checkout offer-ID, zero-total, CAPTCHA and duplicate-submit safeguards remain.
+- **25 offline simulations passed**, including the reported `$100k` / `¥8,839` dropdown, a sibling radio control, both-free preference, and contradictory prices. **Not yet validated on a live logged-in Fab checkout.**
+
+## v2.7.2 automatic free Bundle license selection
+
+- **No manual license dropdown required when Fab exposes a recognizable control.** The Bundle runner now selects the license tier on Fab's own details page **before** clicking **Buy now**.
+- The decision is based on the Bundle's verified free metadata, **not** the order of options: **Professional when free; otherwise Personal when free**. For example, if Personal is **¥0** and Professional is **¥8,839**, select Personal.
+- The script waits for the control to visibly confirm the chosen tier. If the dropdown, option, or confirmation cannot be found, or the UI appears to show a paid price, **the Bundle is stopped for review without clicking Buy now**.
+- After selection, the same strict official Checkout checks remain: the offer ID must match the selected free tier, the checkout must say it is free, all visible currency amounts must be zero, and no visible CAPTCHA may be active.
+- This control-handling change was tested in **offline DOM simulations only**. Fab may change the dropdown markup; first test one Bundle with the **Test Bundle ×1** button. Avoid treating a popup or Checkout mismatch as success.
+
+## v2.7.1 ownership-check repair
+
+- Fixes v2.7's incorrect `Already` result when a Bundle says **Some items are already saved in My Library**. A few saved child assets do **not** mean the whole Bundle has been acquired.
+- The program now checks member entitlements but does not mistake those alone for proof of a whole-Bundle purchase (see v2.7.6). If it cannot verify ownership after submitting, it uses `checkout_uncertain` and stops instead of incorrectly counting success.
+- On load, the program reclassifies only older Bundle history records based on the faulty page-text check as `needs_review`, so the new checker can revisit them. Verified records backed by all-member checks are preserved.
+- **Do not blindly retry** a Bundle after a checkout has already been submitted and marked `checkout_uncertain`.
+
+## What's new
+
+- **One queue:** Search page **Claim batch** processes ordinary Listings and free Bundles in one batch.
+- **Automated official Bundle UI:** For each Bundle, a reusable Fab-owned runner window opens the **Bundle detail page** automatically, selects the eligible free license in the Fab UI, clicks **Buy now**, checks the embedded official Checkout, and clicks **Add to library** **once** if strict checks pass.
+- **No script confirmation popups:** Starting **Claim batch** or **Claim ×1** now acts directly, without the script displaying `confirm()` prompts. Fab's own CAPTCHA, EULA or account dialogs are not dismissed or bypassed.
+- **Price + license safeguards:** The script requires a zero-price license in Fab metadata, checks that the Checkout's selected offer ID corresponds to that same license, and requires both an explicit free checkout message and a zero-currency amount. If Professional is free, a checkout for Personal will be **stopped** rather than submitted. Personal is allowed if Professional is unavailable or not free.
+- **Ownership verification:** Owning the member listings alone no longer verifies a Bundle purchase. Bundle-level saved state or convincing post-checkout evidence is required. A partial-ownership banner is never sufficient. An unconfirmed checkout is saved as `checkout_uncertain`, **not** as acquired.
+- **Network tolerance:** Existing GET retries, network recovery, history, 1–99999 range, pause/resume/stop and ordinary Professional → Personal → CC-BY logic remain.
+
+## Installation / update
+
+1. Finish or stop the old collector. **Refresh the Fab search page** to remove the previous script instance.
+2. Open Chrome DevTools (`F12` → `Console`).
+3. Copy **all** of `fab-batch-collector.js` from this repository, paste it into Console and press Enter.
+4. The **Fab Batch Collector v2.7.8** panel appears. Nothing is claimed just by loading it.
+
+## Batch operation
+
+1. Sign in to [Fab](https://www.fab.com/search?is_free=1) and filter **Free**.
+2. Click **Preview** to inspect visible ordinary Listings and Bundle counts.
+3. First use the **Test Bundle ×1** panel button to test one free Bundle without manually opening its page. Then enter a quantity from **1 to 99999**, leave **Auto-scroll** enabled if desired, and leave **Auto-claim verified FREE Bundles** checked.
+4. Click **▶ Claim batch** **once**. The script will not display additional browser `confirm()` dialogs.
+5. If Bundles are included, the script may open **one reusable browser popup** that navigates to Bundle detail pages automatically. If the popup is blocked, it tries a visible same-origin iframe runner instead. Keep the runner window available during the batch.
+6. Watch the panel and Console. A paid, unknown-price or mismatched-offer Bundle **stops the batch**. An active CAPTCHA **pauses** it until you complete the challenge; the script then revalidates the offer and amount.
+7. Verify some newly acquired items in **My Library**. Ordinary Listing `accepted` status is an HTTP success, not an independent entitlement check.
+
+### Start from Console (optional)
 
 ```javascript
 fabCollector.preview();
-fabCollector.bundleReport();
+// One Bundle only (skips ordinary Listings):
+// fabCollector.start({limit:1, onlyBundles:true});
 
-// Preview without modifying your cart/library:
-fabCollector.start({limit:5, dryRun:true, includeBundles:true});
+// Non-mutating preview of one resource
+fabCollector.start({limit:1, dryRun:true, includeBundles:true, onlyBundles:true});
 
-// Batch: includes ordinary listings + staged free Bundles:
+// Unified batch: ordinary Listings + official FREE Bundle Checkout
 fabCollector.start({
-  limit: 100,
-  tier: 'professional',
-  fallbackToPersonal: true,
-  includeBundles: true,
-  autoScroll: true,
-  retrySkipped: true,
-  retryFailed: true,
-  delayMs: 3000
+  limit:100,
+  includeBundles:true,
+  tier:'professional',
+  fallbackToPersonal:true,
+  autoScroll:true,
+  delayMs:3000,
+  retrySkipped:true,
+  retryFailed:true
 });
 
-fabCollector.cartStatus();            // Check cart line price reports
-fabCollector.openCart();              // Opens Fab's official cart after a zero-price read
-fabCollector.verifyBundleCheckout();  // Verify ownership of bundle member listings
 fabCollector.status();
+fabCollector.savedBatch();             // Saved interruption checkpoint, if any
+fabCollector.eventLog().slice(-30);   // Recent diagnostic events
+// After a browser reload, re-paste the script and explicitly resume:
+// fabCollector.resumeSavedBatch();
+// fabCollector.discardSavedCheckpoint(); // Keeps claim history
 fabCollector.report();
 fabCollector.exportHistory();
 fabCollector.exportCsv();
+fabCollector.downloadDiagnostics();
 fabCollector.pause();
 fabCollector.resume();
 fabCollector.stop();
 ```
 
-## Bundle safety rules
+## Strict checkout rules
 
-- A Bundle's `priceTier` value is **not** considered final proof of the checkout price. The script checks the actual returned cart line's `priceInfo`.
-- If a newly staged Professional tier costs money, the tool tries to remove **only that newly staged line**, then may try Personal if the bundle metadata confirms it is free. If removal or cart verification fails, the run stops and requires inspection.
-- Non-empty existing carts are not modified. Bundles can conflict with separately added member listings in the same cart.
-- Network or server failures on **GET** may be retried. **POST** and uncertain changes are never automatically repeated.
-- HTTP 401, 403 and 429 stop the run; do not attempt to circumvent access controls or limits.
-- The cart may be adjusted by Fab after each change. **Always review the final amount in Fab's own interface**; nothing in this script authorizes a paid purchase.
-- Unverified or ambiguous licenses are skipped. The Bundle feature does not automatically process paid orders.
-- If the checkout flow changes, the script should stop safely or ask for manual review rather than guess.
+The Bundle runner is **not** an unchecked "Buy now" clicker. It also checks the official on-page license selector before invoking Buy now. It refuses to submit if any of the following apply:
 
-## Persistent history
+- Bundle metadata does not contain a **uniquely identifiable free** Personal or Professional tier with an `offerId`.
+- The Fab **Select a License** control cannot be selected and visibly confirmed as the intended free tier.
+- The official Checkout frame cannot be read due to same-origin restrictions.
+- The Checkout URL cannot be matched to exactly one of the free license offers.
+- Both tiers are free but the Checkout selected Personal instead of preferred Professional.
+- The Checkout does not explicitly say the order is **free**, does not show a currency amount of **zero**, or displays a **nonzero** amount.
+- A visible CAPTCHA/security challenge remains active. The script pauses for human verification rather than clicking the challenge. After it closes, all checkout safety checks are repeated before any submission.
+- Checkout buttons are missing/ambiguous or the runner could not load.
 
-Uses the existing `fab-batch-collector-v2.1-history` localStorage key and reads compatible old history. Bundle entries use the key prefix `bundle:` to avoid mixing Bundle and listing identities. Export JSON/CSV before clearing browser data.
+A pending checkout **must not be automatically clicked again** if the result is uncertain. The tool records the Bundle as `checkout_uncertain` and stops. Check your account's My Library before any manual retry.
 
-Statuses: `accepted`, `already`, `verified`, `carted`, `skipped`, `failed`, `uncertain`, `cart_uncertain`, `needs_review`.
+## What the history statuses mean
 
-- `accepted`: Fab accepted a listing request, but you should still verify My Library.
-- `carted`: a Bundle was staged; it **is not yet acquired**.
-- `verified`: all Bundle member listings were confirmed owned by the current account via the status API.
-- `uncertain` / `cart_uncertain`: a write may have succeeded. Check the library/cart manually before retrying.
+The tool preserves the `fab-batch-collector-v2.1-history` localStorage key for compatibility.
 
-## Local tests
+| Status | Meaning |
+|---|---|
+| `accepted` | Ordinary Listing HTTP request accepted; verify in My Library. |
+| `already` | Ownership/already-owned signal returned for a Listing. |
+| `verified` | Bundle-level saved status or post-checkout evidence confirmed. Child-only ownership is not enough. |
+| `listing_pending` | Write-ahead marker before an ordinary Listing POST; after reload, verify ownership only. |
+| `captcha_waiting` | Visible human verification before any checkout submission; safe to re-inspect after interrupted run. |
+| `checkout_pending` | Zero-price Bundle checkout may have been submitted; entitlement verification still in progress. |
+| `checkout_uncertain` | Checkout was clicked once but ownership was not confirmed. **Do not retry blindly.** |
+| `needs_review` | Bundle metadata, checkout amount, offer identity, or runner safety checks failed; a CAPTCHA by itself is no longer an error. |
+| `skipped` / `failed` | Resource not processed successfully; inspect diagnostics. |
+| `carted` / `cart_uncertain` | Older v2.6 cart-flow records; still preserved and not automatically retried. |
 
-Run with Node.js:
+`limit` is the maximum number of assets **inspected**, not a guarantee of the number added. Browser throttling, pagination, service-side restrictions, CAPTCHA, network loss and changes to the Fab interface can stop a batch early.
+
+## Browser limitations
+
+The script is a **Console script**, not a Tampermonkey extension. Browser popup blocking, cross-origin navigation restrictions and Fab UI event checks may prevent some automated steps. A fallback iframe is visible and will **not bypass** `frame-ancestors` protections. It is normal for the site to require user intervention for an EULA, CAPTCHA or other account challenge. The script does not automatically solve or dismiss those dialogs. A visible challenge pauses the batch while the script is running.
+
+The **Claim current FREE Bundle** function from earlier v2.6 remains experimental for a Bundle detail page; it is separate from the new search-page batch runner and is not needed for normal bulk use.
+
+## Test and project files
+
+```text
+fab-batch-collector/
+├── fab-batch-collector.js
+├── README.md
+├── CHANGELOG.md
+└── tests/
+    └── run-tests.js
+```
+
+Run the offline tests (no live Fab network calls):
 
 ```bash
 node tests/run-tests.js
 ```
 
-These are **mock tests** for selection, staging, cart safety, ordinary listing compatibility, and ownership checks. They do not prove compatibility with Fab's live internal APIs or payment screens.
+The included tests use simulated browser and checkout behavior. They do not log into Fab, submit real purchases or prove live compatibility.
 
 ## Responsibility
 
-Review code before running it in an authenticated browser. Do not share cookies, CSRF tokens, account details, or sensitive request headers. Respect Fab's license terms, rate limits, terms of service, and relevant user agreements. CC-BY assets may require attribution. No checkout, purchase, payment or EULA acceptance is automated.
-
-
-## Experimental same-origin free Checkout click (Bundle detail page)
-
-On a **Bundle detail page** that you have reviewed, load the script and call:
-
-```javascript
-fabCollector.claimCurrentFreeBundle()
-```
-
-Or use **Claim current FREE Bundle** on the panel. This is a separate, experimental
-one-bundle UI workflow (not the ordinary Claim batch/cart workflow). It clicks
-Fab's **Buy now**, waits for the same-origin embedded Checkout, requires both an
-explicit **This is free** message and a zero-currency total, and clicks the
-Checkout **Add to library** button once. No paid or ambiguous checkout is submitted.
-
-If you already have the Checkout open, it skips the Buy now click. On any
-failure, inspect the Checkout manually; the tool will never retry that final
-click in the same page session. **Server completion/ownership is not yet
-independently verified**. Check My Library. Browser security, user activation,
-CAPTCHA, or page changes may prevent automation; no bypass is attempted.
-
-**License caveat:** this UI helper does not reliably prove whether Fab selected
-Professional or Personal, even when both are shown as free. Use the existing
-cart flow to select a known Professional offer ID when license tier matters.
+Use only with an account you are authorized to control. Review code before running it within an authenticated session. Do not disclose cookies, CSRF tokens, authorization headers or full HAR files. Respect Fab's terms, asset licenses and request limits. CC-BY assets may require author attribution. Never attempt to bypass rate limits, CAPTCHA or payment checks.
