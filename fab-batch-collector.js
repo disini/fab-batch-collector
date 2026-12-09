@@ -1,5 +1,5 @@
 /**
- * Fab Batch Collector v2.3.1 — unofficial, experimental
+ * Fab Batch Collector v2.4.0 — unofficial, experimental
  * https://github.com/disini/fab-batch-collector
  * Adapted from Bathur's Fab Batch Add Enhanced:
  * https://gist.github.com/Bathur/4cc1ab17a2b09e706485eb95307ac73f
@@ -9,7 +9,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '2.3.1';
+  const VERSION = '2.4.0';
   const PREFIX = '[FabCollector]';
   const HISTORY_KEY = 'fab-batch-collector-v2.1-history';
   const V2_KEY = 'fab-batch-collector-v2';
@@ -29,11 +29,14 @@
   // Remove our own old panel, if a prior version had one.
   document.getElementById('fab-collector-v23-panel')?.remove();
   document.getElementById('fab-collector-v231-panel')?.remove();
+  document.getElementById('fab-collector-v24-panel')?.remove();
 
   const state = {
     version: VERSION, running: false, paused: false, stop: false,
     inspected: 0, accepted: 0, already: 0, skipped: 0, failed: 0,
-    dryRuns: 0, lastError: null, current: null, lastRun: null
+    dryRuns: 0, lastError: null, current: null, lastRun: null,
+    batchLimit: 0, batchInspected: 0,
+    licenseCounts: { professional: 0, personal: 0, 'cc-by': 0 }
   };
   const processedThisSession = new Set();
   const seenOnPage = new Map();
@@ -58,8 +61,16 @@
     try { localStorage.setItem(HISTORY_KEY, JSON.stringify(history)); }
     catch (e) { warn('History storage failed:', e.message); }
   }
-  function record(item, result, note = '', tier = null) {
-    history[item.id] = { name: item.name, result, tier, note, at: new Date().toISOString() };
+  function record(item, result, note = '', tier = null, attribution = {}) {
+    // Existing records are updated only when a new result has been received.
+    // No credentials, cookies, or offer IDs are stored.
+    history[item.id] = {
+      name: item.name, result, tier, note,
+      url: `https://www.fab.com/listings/${item.id}`,
+      author: attribution.author || history[item.id]?.author || '',
+      licenseUrl: attribution.licenseUrl || history[item.id]?.licenseUrl || '',
+      at: new Date().toISOString()
+    };
     persist();
   }
   function csrf() {
@@ -243,6 +254,23 @@
     diagnostics.set(item.id, result);
     return result;
   }
+  function attributionInfo(listing, doc) {
+    // Attribution data is best-effort only: always verify the asset page.
+    const candidates = [
+      listing?.seller?.name, listing?.seller?.displayName,
+      listing?.publisher?.name, listing?.publisher?.displayName,
+      listing?.creator?.name, listing?.creator?.displayName,
+      listing?.user?.displayName
+    ];
+    const author = candidates.find(x => typeof x === 'string' && x.trim()) || '';
+    const link = [...doc.querySelectorAll('a[href]')].find(a => {
+      try {
+        const u = new URL(a.href, location.origin);
+        return u.hostname === 'creativecommons.org' && /^\/licenses\/by\//i.test(u.pathname);
+      } catch { return false; }
+    });
+    return { author, licenseUrl: link?.href || '' };
+  }
   async function processItem(item, opt) {
     const [pageRes, priceRes] = await Promise.all([
       request(item.url, { headers: { Accept: 'text/html' } }),
@@ -251,6 +279,7 @@
     const html = await pageRes.text();
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const listing = listingData(html, item.id);
+    const attribution = attributionInfo(listing, doc);
     const licenses = Array.isArray(listing.licenses) ? listing.licenses : [];
     const priceInfo = await priceRes.json();
     let selected = selectStandardOffer(priceInfo, licenses, opt.tier, opt.fallbackToPersonal);
@@ -285,7 +314,7 @@
     if (state.stop) return 'stopped';
     if (await ownershipState(item.id)) {
       state.already++;
-      record(item, 'already', 'Ownership endpoint confirms acquired', selected.tier);
+      record(item, 'already', 'Ownership endpoint confirms acquired', selected.tier, attribution);
       log('Already in My Library:', item.name);
       return 'already';
     }
@@ -300,14 +329,15 @@
     });
     if (res.status === 409) {
       state.already++;
-      record(item, 'already', 'Server reported already in library', selected.tier);
+      record(item, 'already', 'Server reported already in library', selected.tier, attribution);
       log('Already in library:', item.name);
       return 'already';
     }
     state.accepted++;
+    state.licenseCounts[selected.tier] = (state.licenseCounts[selected.tier] || 0) + 1;
     record(item, 'accepted', selected.tier === 'cc-by'
       ? 'HTTP success; CC-BY attribution required; confirm in My Library'
-      : 'HTTP success; confirm in My Library', selected.tier);
+      : 'HTTP success; confirm in My Library', selected.tier, attribution);
     log('Server accepted:', item.name, `[${selected.tier}]`,
       selected.tier === 'cc-by' ? '(attribution required; verify in My Library)' : '(verify in My Library)');
     return 'accepted';
@@ -324,16 +354,21 @@
       (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight));
   }
   async function scrollMore() {
+    // Scroll in steps: jumping straight to the bottom can miss virtualized/lazy items.
     const before = seenOnPage.size;
+    let moved = false;
     for (const el of scrollers().slice(0, 3)) {
       if (state.stop) break;
-      el.scrollTop = el.scrollHeight;
-      if (el === document.scrollingElement)
-        window.scrollTo(0, document.documentElement.scrollHeight);
+      const max = Math.max(0, el.scrollHeight - el.clientHeight);
+      const target = Math.min(max, el.scrollTop + Math.max(250, Math.floor(el.clientHeight * 0.85)));
+      if (target > el.scrollTop + 1) {
+        el.scrollTop = target;
+        moved = true;
+      }
     }
-    await sleep(2200);
+    await sleep(1200);
     collect();
-    return seenOnPage.size > before;
+    return { grew: seenOnPage.size > before, moved };
   }
   async function waitIfPaused() {
     while (state.paused && !state.stop) await sleep(200);
@@ -354,7 +389,9 @@
     if (!confirm(`Fab Collector v${VERSION}\nUp to ${limit} assets.\nPolicy: ${policy}.\n` +
       (dryRun ? 'DRY RUN — nothing added.' : 'Real add-to-library requests WILL be sent.') +
       '\nContinue?')) return;
-    Object.assign(state, { running: true, paused: false, stop: false, lastError: null });
+    Object.assign(state, { running: true, paused: false, stop: false, lastError: null,
+      batchLimit: limit, batchInspected: 0 });
+    refreshPanel();
     const stats = { inspected: 0, accepted: 0, already: 0, skipped: 0, failed: 0, dryRuns: 0 };
     const runSeen = new Set();
     let stalls = 0;
@@ -373,8 +410,8 @@
         });
         if (!todo.length) {
           if (!autoScroll || stalls >= 5) break;
-          const grew = await scrollMore();
-          stalls = grew ? 0 : stalls + 1;
+          const { grew, moved } = await scrollMore();
+          stalls = (grew || moved) ? 0 : stalls + 1;
           refreshPanel();
           continue;
         }
@@ -385,7 +422,9 @@
           runSeen.add(item.id);
           if (!dryRun) processedThisSession.add(item.id);
           stats.inspected++; state.inspected++;
+          state.batchInspected = stats.inspected;
           state.current = item.name;
+          refreshPanel();
           try {
             const result = await processItem(item, { tier, fallbackToPersonal, dryRun });
             if (result === 'accepted') stats.accepted++;
@@ -406,17 +445,30 @@
     } finally {
       state.running = false;
       state.current = null;
-      state.lastRun = { ...stats, stopped: state.stop, at: new Date().toISOString() };
+      state.lastRun = { ...stats, limit, stopped: state.stop, at: new Date().toISOString() };
       refreshPanel();
       log('Finished:', state.lastRun, 'Total status:', status());
     }
     return state.lastRun;
   }
+  function historySummary() {
+    const counts = {}, byLicense = {};
+    for (const v of Object.values(history)) {
+      const result = v.result || 'unknown';
+      counts[result] = (counts[result] || 0) + 1;
+      if (['accepted','already'].includes(result) && v.tier) {
+        byLicense[v.tier] = (byLicense[v.tier] || 0) + 1;
+      }
+    }
+    return { counts, byLicense };
+  }
   function report() {
-    const counts = {};
-    for (const v of Object.values(history)) counts[v.result || 'unknown'] = (counts[v.result || 'unknown'] || 0) + 1;
-    console.table(counts);
-    return { counts, history: { ...history } };
+    const summary = historySummary();
+    console.log(PREFIX, 'History status counts');
+    console.table(summary.counts);
+    console.log(PREFIX, 'Accepted/already by license (HTTP status, not library verification)');
+    console.table(summary.byLicense);
+    return { ...summary, history: { ...history } };
   }
   function specialReport() {
     const rows = [...diagnostics.values()];
@@ -430,7 +482,24 @@
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)],
       { type: 'application/json' }));
     const a = document.createElement('a');
-    a.href = url; a.download = 'fab-collector-v2.3.1-history.json'; a.click();
+    a.href = url; a.download = 'fab-collector-v2.4-history.json'; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+  function exportCsv() {
+    const escapeCsv = value => '"' + String(value ?? '').replace(/"/g, '""') + '"';
+    const rows = [['id','name','result','license','author','licenseUrl','sourceUrl','note','date']];
+    for (const [id, entry] of Object.entries(history)) {
+      rows.push([id,entry.name,entry.result,entry.tier,entry.author || '',
+        entry.licenseUrl || '', entry.url || `https://www.fab.com/listings/${id}`,
+        entry.note || '', entry.at || '']);
+    }
+    // A UTF-8 BOM helps Windows Excel display Unicode asset names correctly.
+    const csv = '\uFEFF' + rows.map(row => row.map(escapeCsv).join(',')).join('\r\n');
+    const url = URL.createObjectURL(new Blob([csv], { type:'text/csv;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'fab-collector-v2.4-history.csv';
+    a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
   function resetSession() {
@@ -454,61 +523,136 @@
   let panel;
   function refreshPanel() {
     if (!panel?.isConnected) return;
-    const counters = panel.querySelector('[data-fab-counters]');
     const current = panel.querySelector('[data-fab-current]');
-    if (counters) counters.textContent = `Checked ${state.inspected} · Accepted ${state.accepted} · Skipped ${state.skipped} · Failed ${state.failed}`;
+    const counters = panel.querySelector('[data-fab-counters]');
+    const totals = panel.querySelector('[data-fab-tiers]');
+    const progress = panel.querySelector('[data-fab-progress]');
+    const startButton = panel.querySelector('[data-fab-start]');
+    const batchCount = panel.querySelector('[data-fab-limit]');
+    if (counters) counters.textContent = `Checked ${state.inspected} · Accepted ${state.accepted} · Already ${state.already} · Skipped ${state.skipped} · Failed ${state.failed}`;
+    const { byLicense } = historySummary();
+    if (totals) totals.textContent = `Recorded: Professional ${byLicense.professional || 0} · Personal ${byLicense.personal || 0} · CC-BY ${byLicense['cc-by'] || 0}`;
     if (current) current.textContent = state.running
       ? `${state.paused ? 'PAUSED' : 'RUNNING'}: ${state.current || 'loading'}`
       : `Idle · v${VERSION} · ${seenOnPage.size} seen`;
+    if (progress) {
+      const last = state.lastRun;
+      progress.textContent = state.running
+        ? `This batch: ${state.batchInspected} / ${state.batchLimit} inspected · ${Math.round(100 * state.batchInspected / (state.batchLimit || 1))}%`
+        : last
+          ? `Last batch: ${last.inspected}/${last.limit || '?'} checked · ${last.accepted} accepted · ${last.failed} failed${last.stopped ? ' (stopped)' : ''}`
+          : `Ready · ${Object.keys(history).length} saved history entries`;
+    }
+    const countValue = batchCount ? Number(batchCount.value) : NaN;
+    const validCount = batchCount && batchCount.value.trim() !== '' &&
+      Number.isInteger(countValue) && countValue >= 100 && countValue <= 300;
+    if (startButton) {
+      startButton.disabled = state.running || !validCount;
+      startButton.style.opacity = startButton.disabled ? '0.5' : '1';
+      startButton.title = !validCount ? 'Enter an integer from 100 to 300' : '';
+    }
+    if (batchCount) {
+      batchCount.disabled = state.running;
+      batchCount.setAttribute('aria-invalid', String(!validCount));
+    }
+    const errorText = panel.querySelector('[data-fab-limit-error]');
+    if (errorText) errorText.textContent = validCount
+      ? 'Processes up to this many assets; successful claims may be fewer.'
+      : 'Please enter a whole number between 100 and 300.';
   }
   function showPanel() {
     if (panel?.isConnected) { panel.hidden = false; refreshPanel(); return; }
     panel = document.createElement('div');
-    panel.id = 'fab-collector-v231-panel';
+    panel.id = 'fab-collector-v24-panel';
     panel.style.cssText = [
-      'position:fixed','right:16px','bottom:16px','width:290px','max-width:calc(100vw - 32px)',
-      'padding:12px','border-radius:10px','z-index:2147483646','background:#19202b',
+      'position:fixed','right:16px','bottom:16px','width:325px','max-width:calc(100vw - 32px)',
+      'padding:13px','border-radius:12px','z-index:2147483646','background:#19202b',
+      'max-height:calc(100vh - 32px)','overflow-y:auto',
       'color:#fff','box-shadow:0 4px 18px #0009','font:12px/1.5 system-ui,sans-serif'
     ].join(';');
     const title = document.createElement('div');
     title.textContent = `Fab Batch Collector v${VERSION}`;
-    title.style.cssText = 'font-weight:700;font-size:14px;margin-bottom:6px';
+    title.style.cssText = 'font-weight:700;font-size:15px;margin-bottom:6px';
     const current = document.createElement('div');
     current.dataset.fabCurrent = '';
     current.style.cssText = 'color:#b9d5fb;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
     const count = document.createElement('div'); count.dataset.fabCounters = '';
-    count.style.cssText = 'margin:5px 0 10px';
+    count.style.cssText = 'margin:5px 0';
+    const totals = document.createElement('div'); totals.dataset.fabTiers = '';
+    totals.style.cssText = 'margin-bottom:7px;color:#99e1b2';
+    const progress = document.createElement('div'); progress.dataset.fabProgress = '';
+    progress.style.cssText = 'font-size:11px;color:#ccc;margin-bottom:10px';
+    const settings = document.createElement('div');
+    settings.style.cssText = 'display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:9px';
+    const countLabel = document.createElement('label');
+    countLabel.textContent = 'Batch quantity (100–300) ';
+    countLabel.style.cssText = 'display:flex;align-items:center;gap:6px';
+    const batch = document.createElement('input');
+    batch.dataset.fabLimit = '';
+    batch.type = 'number';
+    batch.min = '100'; batch.max = '300'; batch.step = '1';
+    batch.value = '100';
+    batch.setAttribute('inputmode', 'numeric');
+    batch.setAttribute('aria-label', 'Number of assets to process, 100 through 300');
+    batch.style.cssText = 'width:82px;box-sizing:border-box;background:#29384b;color:#fff;border:1px solid #77849a;border-radius:5px;padding:5px';
+    batch.addEventListener('input', refreshPanel);
+    batch.addEventListener('change', refreshPanel);
+    countLabel.appendChild(batch);
+    const scrollLabel = document.createElement('label');
+    scrollLabel.style.cssText = 'display:flex;gap:4px;align-items:center';
+    const auto = document.createElement('input'); auto.type = 'checkbox'; auto.checked = true;
+    scrollLabel.append(auto, document.createTextNode('Auto-scroll'));
+    settings.append(countLabel,scrollLabel);
+    const limitError = document.createElement('div');
+    limitError.dataset.fabLimitError = '';
+    limitError.style.cssText = 'font-size:11px;color:#c5d0df;margin:-4px 0 9px';
     const buttons = document.createElement('div');
     buttons.style.cssText = 'display:flex;flex-wrap:wrap;gap:5px';
-    function add(text, fn) {
+    function add(text, fn, main=false) {
       const b = document.createElement('button');
       b.type = 'button'; b.textContent = text;
-      b.style.cssText = 'background:#37485c;color:white;border:1px solid #758498;border-radius:5px;padding:5px 7px;cursor:pointer';
+      b.style.cssText = `background:${main ? '#167f56' : '#37485c'};color:white;border:1px solid #758498;border-radius:5px;padding:6px 9px;cursor:pointer`;
       b.onclick = () => { try { Promise.resolve(fn()).catch(e => console.error(PREFIX,e)); }
         catch(e) { console.error(PREFIX,e); } };
       buttons.appendChild(b);
+      return b;
     }
-    add('Preview', preview);
-    add('Dry run ×1', () => start({ limit:1, dryRun:true }));
-    add('Claim ×1', () => start({ limit:1 }));
-    add('Pause', () => { state.paused = true; refreshPanel(); });
-    add('Resume', () => { state.paused = false; refreshPanel(); });
-    add('Stop', () => { state.stop = true; state.paused = false; refreshPanel(); });
-    add('Export', exportHistory);
-    add('Hide', () => { panel.hidden = true; });
-    panel.append(title, current, count, buttons);
+    const batchButton = add('▶ Claim batch', () => {
+      const limit = Number(batch.value);
+      if (batch.value.trim() === '' || !Number.isInteger(limit) || limit < 100 || limit > 300) {
+        refreshPanel();
+        warn('Batch quantity must be an integer from 100 to 300.');
+        return;
+      }
+      return start({
+        limit, autoScroll: auto.checked,
+        tier: 'professional', fallbackToPersonal: true, retrySkipped: true,
+        retryFailed: true, delayMs: 3000
+      });
+    }, true);
+    batchButton.dataset.fabStart = '';
+    add('Preview',preview);
+    add('Dry run ×1',() => start({limit:1,dryRun:true}));
+    add('Claim ×1',() => start({limit:1}));
+    add('Pause',() => {state.paused = true;refreshPanel();});
+    add('Resume',() => {state.paused = false;refreshPanel();});
+    add('Stop',() => {state.stop = true;state.paused = false;refreshPanel();});
+    add('Export JSON',exportHistory);
+    add('Export CSV',exportCsv);
+    add('Hide',() => {panel.hidden=true;});
+    panel.append(title,current,count,totals,progress,settings,limitError,buttons);
     document.body.appendChild(panel);
     refreshPanel();
   }
   function hidePanel() { if (panel) panel.hidden = true; }
   window.fabCollector = {
     version: VERSION, preview, start, status, report, specialReport,
-    exportHistory, history: () => ({...history}), diagnostics: () => [...diagnostics.values()],
+    exportHistory, exportCsv, history: () => ({...history}), diagnostics: () => [...diagnostics.values()],
     resetSession, clearSkipped, showPanel, hidePanel,
     pause() { state.paused = true; log('Paused; current request may finish'); refreshPanel(); },
     resume() { state.paused = false; log('Resumed'); refreshPanel(); },
     stop() { state.stop = true; state.paused = false; log('Stop requested'); refreshPanel(); }
   };
-  log(`v${VERSION} loaded. Preview first; dry run before claiming. showPanel() for controls.`);
-  // Make panel opt-in: no automatic UI modifications beyond exposing API.
+  log(`v${VERSION} loaded. Use the panel's Claim batch button or call start() from the Console.`);
+  showPanel();
 })();
