@@ -1,5 +1,5 @@
 /**
- * Fab Batch Collector v2.6.0 — unofficial, experimental
+ * Fab Batch Collector v2.7.8 — unofficial, experimental
  * https://github.com/disini/fab-batch-collector
  * Adapted from Bathur's Fab Batch Add Enhanced:
  * https://gist.github.com/Bathur/4cc1ab17a2b09e706485eb95307ac73f
@@ -9,10 +9,12 @@
  */
 (() => {
   'use strict';
-  const VERSION = '2.6.0';
+  const VERSION = '2.7.8';
   const PREFIX = '[FabCollector]';
   const HISTORY_KEY = 'fab-batch-collector-v2.1-history';
   const V2_KEY = 'fab-batch-collector-v2';
+  const CHECKPOINT_KEY = 'fab-batch-collector-v2.7.4-checkpoint'; // Retained for v2.7.4 upgrade compatibility.
+  const EVENTS_KEY = 'fab-batch-collector-v2.7.4-events'; // Retain existing diagnostics.
   const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const log = (...args) => console.log(PREFIX, ...args);
@@ -32,6 +34,8 @@
   document.getElementById('fab-collector-v24-panel')?.remove();
   document.getElementById('fab-collector-v25-panel')?.remove();
   document.getElementById('fab-collector-v26-panel')?.remove();
+  document.getElementById('fab-collector-v27-panel')?.remove();
+  document.getElementById('fab-collector-bundle-frame')?.remove();
   if (typeof window.fabCollector?.dispose === 'function') window.fabCollector.dispose();
 
   const state = {
@@ -44,7 +48,9 @@
     nextCheckAt: null, lastNetworkIssue: null, pendingNetworkResource: null,
     licenseCounts: { professional: 0, personal: 0, 'cc-by': 0 },
     bundlesCarted: 0, bundlesVerified: 0, bundlesSkipped: 0, bundleNeedsReview: 0,
-    cartStatus: 'not-checked', lastCartCheck: null
+    cartStatus: 'not-checked', lastCartCheck: null,
+    bundleRunner: 'idle', bundlesCheckoutPending: 0,
+    captchaWaiting: false, captchaPhase: null, captchaStartedAt: null, captchaResolutions: 0,
   };
   const processedThisSession = new Set();
   const seenOnPage = new Map();
@@ -57,6 +63,10 @@
   const MAX_BATCH = 99999;
   const MAX_BUNDLES_IN_CART = 40; // Keep the Fab cart small; check out before collecting more.
   const bundleCartedInSession = new Map();
+  let checkpoint = null;
+  const journal = [];
+  let runner = null; // one reusable popup (or visible same-origin iframe fallback)
+  let runnerWatchTimer = null;
   let forceCheck = false;
   let panel;
   const onlineListener = () => {
@@ -80,20 +90,125 @@
   }
   function persist() {
     try { localStorage.setItem(HISTORY_KEY, JSON.stringify(history)); }
-    catch (e) { warn('History storage failed:', e.message); }
+    catch (e) {
+      state.stop=true;state.lastError='Claim history could not be saved: '+String(e.message||e);
+      console.error(PREFIX,state.lastError,'Stopping automatic operations to prevent loss of claim records.');
+    }
   }
+  // Checkpoints contain public listing IDs, progress and selected settings, never
+  // credentials, CSRF values, CAPTCHA responses, session cookies or tokens.
+  function validCheckpoint(raw) {
+    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7',VERSION].includes(raw.version) && raw.options &&
+      Number.isInteger(raw.options.limit) && raw.options.limit >= MIN_BATCH &&
+      raw.options.limit <= MAX_BATCH && Array.isArray(raw.queue) &&
+      Array.isArray(raw.completed) && raw.stats &&
+      raw.queue.every(x => x && UUID.test(x.id) && ['listing','bundle'].includes(x.kind));
+  }
+  function loadCheckpoint() {
+    const raw = readJSON(CHECKPOINT_KEY);
+    return validCheckpoint(raw) ? raw : null;
+  }
+  checkpoint = loadCheckpoint();
+  if (checkpoint && checkpoint.version !== VERSION) {
+    checkpoint.version = VERSION; // Keep the old queue, completed IDs and write-ahead state.
+    saveCheckpoint();
+  }
+  try { const saved = JSON.parse(localStorage.getItem(EVENTS_KEY) || '[]');
+    if (Array.isArray(saved)) journal.push(...saved.slice(-150)); } catch {}
+  function trace(level, phase, item, details) {
+    const entry = {at:new Date().toISOString(),level,phase,
+      resource:item ? `${item.kind === 'bundle' ? 'bundle:' : ''}${item.id}` : '',
+      message:String(details || '').slice(0,450)};
+    journal.push(entry);
+    if (journal.length > 150) journal.splice(0,journal.length-150);
+    try { localStorage.setItem(EVENTS_KEY,JSON.stringify(journal)); }
+    catch(e) {warn('Event log storage failed:',e.message);}
+  }
+  function saveCheckpoint() {
+    if (!checkpoint) return;
+    checkpoint.updatedAt = new Date().toISOString();
+    try {localStorage.setItem(CHECKPOINT_KEY,JSON.stringify(checkpoint));}
+    catch(e) {
+      state.stop=true;state.lastError='Checkpoint could not be saved: '+String(e.message||e);
+      console.error(PREFIX,state.lastError,'Stopping automatic operations before further submissions.');
+    }
+  }
+  function checkpointStep(item, phase, extras={}) {
+    if (!checkpoint || !item) return;
+    const old=checkpoint.current && checkpoint.current.id===item.id &&
+      checkpoint.current.kind===item.kind ? checkpoint.current : null;
+    checkpoint.current={id:item.id,kind:item.kind,name:item.name,
+      phase, ...old, ...extras};
+    checkpoint.current.phase=phase;
+    saveCheckpoint();
+  }
+  function checkpointQueue() {
+    if (!checkpoint) return;
+    const entries=[...seenOnPage.values()].map(x=>({...x,kind:'listing'}))
+      .concat([...seenBundles.values()]);
+    const existing=new Set(checkpoint.queue.map(x=>`${x.kind}:${x.id}`));
+    for (const item of entries) {
+      const key=`${item.kind}:${item.id}`;
+      if (!existing.has(key)) {checkpoint.queue.push(item);existing.add(key);}
+    }
+    saveCheckpoint();
+  }
+  function clearCheckpoint() {
+    checkpoint=null;
+    try {localStorage.removeItem(CHECKPOINT_KEY);} catch {}
+  }
+  function savedBatch() {
+    return checkpoint ? {updatedAt:checkpoint.updatedAt, current:checkpoint.current || null,
+      completed:checkpoint.completed.length, queued:checkpoint.queue.length,
+      options:{...checkpoint.options}, stats:{...checkpoint.stats}} : null;
+  }
+  function eventLog() {return journal.map(x=>({...x}));}
+  function downloadDiagnostics() {
+    const data={version:VERSION,at:new Date().toISOString(),checkpoint:savedBatch(),
+      events:eventLog(),errors:Object.entries(history).filter(([,h])=>
+        ['failed','needs_review','checkout_uncertain','uncertain','captcha_waiting'].includes(h.result))
+        .map(([id,h])=>({id,...h}))};
+    const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+    const link=document.createElement('a');link.href=url;
+    link.download='fab-collector-v2.7.8-diagnostics.json';link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1500);
+  }
+
+  // Older versions treated a partial member notice or owning ALL child assets
+  // as evidence of buying a Bundle. Neither proves the Bundle order itself.
+  // Downgrade only member-based historical evidence; never release a pending
+  // or uncertain checkout merely because it looks unclaimed.
+  let invalidBundleVerifications = 0;
+  for (const [key, h] of Object.entries(history)) {
+    if (!key.startsWith('bundle:') || h?.result !== 'verified') continue;
+    if (/^Fab detail page (?:already shows|shows) Saved in My Library$/i.test(h.note || '') ||
+        /(?:confirms ownership of all|ownership of all \d+|all \d+ (?:Bundle )?members|Recovered pending checkout: Fab confirms ownership)/i.test(h.note || '')) {
+      h.result = 'needs_review';
+      h.note = 'v2.7.6 migrated member-only evidence: owning child assets does not prove a Bundle checkout. ' +
+        String(h.note || '').slice(0,180);
+      invalidBundleVerifications++;
+    }
+  }
+  if (invalidBundleVerifications) {
+    persist();
+    warn(`Reclassified ${invalidBundleVerifications} legacy Bundle records as needs_review: child ownership cannot prove Bundle checkout.`);
+  }
+
   function record(item, result, note = '', tier = null, attribution = {}) {
     // Existing records are updated only when a new result has been received.
     // No credentials, cookies, or offer IDs are stored.
     const key = item.kind === 'bundle' ? `bundle:${item.id}` : item.id;
     history[key] = {
-      kind: item.kind || 'listing', name: item.name, result, tier, note,
+      kind: item.kind || 'listing', name: item.name, result,
+      tier: tier ?? history[key]?.tier ?? null, note,
       url: item.kind === 'bundle' ? `https://www.fab.com/bundles/${item.id}` : `https://www.fab.com/listings/${item.id}`,
       author: attribution.author || history[key]?.author || '',
       licenseUrl: attribution.licenseUrl || history[key]?.licenseUrl || '',
       at: new Date().toISOString()
     };
     persist();
+    if (['failed','needs_review','checkout_uncertain','uncertain','captcha_waiting'].includes(result))
+      trace(result==='captcha_waiting'?'info':'error','record',item,`${result}: ${note}`);
   }
   function csrf() {
     const match = document.cookie.split(';').map(s => s.trim())
@@ -129,16 +244,165 @@
       bundles.set(id, entry);
       if (!seenBundles.has(id)) seenBundles.set(id, entry);
     }
+    // A late checkout can succeed after v2.7.7 timed out. Reconcile a prior
+    // uncertain result ONLY from this exact Bundle's official saved card.
+    for(const item of bundles.values()) {
+      const key=`bundle:${item.id}`;
+      const old=history[key];
+      if (['checkout_pending','checkout_uncertain'].includes(old?.result) &&
+          searchBundleCardSaved(item)) {
+        record(item,'verified','Official Bundle search card now shows Saved in My Library after earlier uncertain checkout',old.tier);
+        trace('info','bundle-late-saved-reconciled',item,'Official exact Bundle search card confirms saved; no repeat checkout');
+        log('Reconciled prior uncertain Bundle from official saved card:',item.name);
+      }
+    }
     return [...bundles.values()];
+  }
+  // A visible, single search card that explicitly says it is saved is stronger
+  // evidence than ownership of individual bundle children. Do not search the
+  // whole page: that would match a different card's Saved in My Library label.
+  function searchBundleCardSaved(item) {
+    for (const a of document.querySelectorAll('a[href*="/bundles/"]')) {
+      let id;
+      try {id=new URL(a.href,location.href).pathname.match(/^\/bundles\/([a-f\d-]{36})(?:\/|$)/i)?.[1];}
+      catch {continue;}
+      if (id?.toLowerCase()!==item.id.toLowerCase()) continue;
+      let el=a;
+      for(let level=0;el && level<6;level++,el=el.parentElement){
+        const text=String(el.innerText || el.textContent || '');
+        if (/\bsaved\s+in\s+my\s+library\b/i.test(text) &&
+            !/\bsome\s+items\s+are\s+already\s+saved\b/i.test(text)) {
+          const links=el.querySelectorAll?.('a[href*="/bundles/"]');
+          if(!links || links.length <= 1) return true;
+        }
+        if(el.querySelectorAll?.('a[href*="/bundles/"]')?.length>1)break;
+      }
+    }
+    return false;
+  }
+  function detailHasBundleSavedState(doc) {
+    // A Bundle's own purchase panel may show a static text badge instead of a
+    // BUTTON after checkout. Never mistake child-card badges or the partial
+    // 'Some items are already saved' warning for the Bundle's badge.
+    if (checkoutUiButtons(doc,/^buy now$/i).length) return false;
+    const markerControls=checkoutUiButtons(doc,
+      /^(?:saved in my library|view in (?:my )?library|go to (?:my )?library)$/i);
+    if (markerControls.length===1) return true;
+    const normalize=el=>String(el?.innerText||el?.textContent||'')
+      .replace(/\u00a0/g,' ').trim().replace(/\s+/g,' ').toLowerCase();
+    const candidates=[...doc.querySelectorAll('div,span,p,strong,b,a')];
+    const formatHeading=candidates.find(el=>normalize(el)==='included formats' &&
+      ![...el.children||[]].some(child=>normalize(child)==='included formats'));
+    for(const el of candidates) {
+      if(normalize(el)!=='saved in my library') continue;
+      if([...(el.children||[])].some(child=>normalize(child)==='saved in my library')) continue;
+      if(el.closest?.('a[href*="/listings/"],a[href*="/bundles/"]')) continue;
+      // Both the badge and Included formats are in the primary purchase sidebar;
+      // badges within 'Items included in this bundle' are farther below.
+      const r=el.getBoundingClientRect?.();
+      if(!r || r.width<=0 || r.height<=0) continue;
+      if(formatHeading) {
+        const h=formatHeading.getBoundingClientRect?.();
+        if(!h || h.width<=0 || h.height<=0 || r.top>=h.top || r.right<h.left-60) continue;
+      } else {
+        const width=doc.defaultView?.innerWidth||doc.documentElement?.clientWidth||0;
+        if(width>720 && r.left<width*0.45) continue;
+      }
+      return true;
+    }
+    // Safe minimal-page fallback; never match a partial-ownership sentence.
+    return /^saved in my library$/i.test(String(doc.body?.innerText||'').trim());
+  }
+  function bundleDirectOwned(item,doc=null) {
+    return searchBundleCardSaved(item) || (doc && detailHasBundleSavedState(doc));
+  }
+  // A prior checkout with unknown outcome MUST NOT be auto-replayed just
+  // because a search card looks unclaimed. The user can explicitly release
+  // one named record after checking their Fab/Epic order history.
+  function approveBundleRetry(id, {confirmedNotPurchased=false}={}) {
+    if(state.running) throw Error('Stop the running batch before reviewing Bundle history.');
+    if(typeof id!=='string' || !UUID.test(id)) throw Error('Expected the exact Bundle UUID.');
+    const key='bundle:'+id.toLowerCase();
+    const h=history[key];
+    if(!h || !BUNDLE_NEVER_REPOST.has(h.result))
+      throw Error('This Bundle has no checkout_uncertain/pending status requiring explicit release.');
+    if(confirmedNotPurchased!==true)
+      throw Error('First confirm in Fab/Epic order history that no checkout succeeded; then pass {confirmedNotPurchased:true}.');
+    const old=h.result;
+    history[key]={...h,result:'needs_review',note:`Explicit user review: no completed order found; released previous ${old} (${new Date().toISOString()}). Previous: ${String(h.note||'').slice(0,170)}`};
+    persist();
+    trace('warning','checkout-manual-release',{id,kind:'bundle',name:h.name},`User released ${old} for one fresh zero-price checkout`);
+    log('Bundle released for one guarded zero-price retry:',h.name,'Previous state:',old);
+    refreshPanel();
+    return {id,previous:old,result:'needs_review',restarted:false};
+  }
+  // v2.7.5: A stored Bundle 'verified' or 'already' result is NOT a reason
+  // to skip a live, read-only entitlement recheck. In particular, older
+  // versions could confuse a partially acquired Bundle with full ownership.
+  // A previously submitted/uncertain checkout is entirely different: NEVER
+  // auto-submit one of those again merely because its card looks unclaimed.
+  const BUNDLE_NEVER_REPOST = new Set([
+    'checkout_pending', 'checkout_uncertain', 'uncertain', 'cart_uncertain',
+    'listing_pending', 'carted'
+  ]);
+  function eligibility(item, options={}, completed=new Set()) {
+    const key=item.kind==='bundle' ? `bundle:${item.id}` : item.id;
+    const previous=history[key]?.result || 'new';
+    if(completed.has(key)) return {eligible:false,previous,reason:'completed in saved/current batch'};
+    if(options.retryOnlyFailed && previous!=='failed')
+      return {eligible:false,previous,reason:'retry-only-failed filter'};
+    if(processedThisSession.has(key))
+      return {eligible:false,previous,reason:'processed in this batch session'};
+    if(item.kind==='bundle') {
+      if(BUNDLE_NEVER_REPOST.has(previous))
+        return {eligible:false,previous,reason:'checkout/submission status requires ownership-only review; NEVER resubmit automatically'};
+      if(['verified','already','accepted'].includes(previous))
+        return {eligible:true,previous,reason:'recheck recorded Bundle ownership before any checkout'};
+    } else if(['accepted','already','verified','carted','uncertain','cart_uncertain',
+                'listing_pending','checkout_pending','checkout_uncertain'].includes(previous)) {
+      return {eligible:false,previous,reason:'existing Listing claim/pending submission'};
+    }
+    if(previous==='skipped' && !options.retrySkipped)
+      return {eligible:false,previous,reason:'skipped; retrySkipped is off'};
+    if(previous==='needs_review' && !options.retrySkipped)
+      return {eligible:false,previous,reason:'needs_review; retrySkipped is off'};
+    if(previous==='failed' && !options.retryFailed)
+      return {eligible:false,previous,reason:'failed; retryFailed is off'};
+    return {eligible:true,previous,reason:previous==='new'?'not previously attempted':'retryable pre-submit status'};
+  }
+  function bundleAudit(options={}) {
+    collectBundles();
+    const results=[...seenBundles.values()].map(item=>{
+      const e=eligibility(item,{retrySkipped:true,retryFailed:true,...options});
+      return {name:item.name,id:item.id,history:e.previous,cardSaved:searchBundleCardSaved(item),
+        eligible:e.eligible,reason:e.reason,
+        nextAction:BUNDLE_NEVER_REPOST.has(e.previous)
+          ? `Review Fab/Epic order history; only if no purchase: fabCollector.approveBundleRetry('${item.id}', {confirmedNotPurchased:true})`
+          : (e.eligible ? 'Eligible for guarded free Checkout inspection' : 'Excluded by current queue/history')};
+    });
+    console.table(results);
+    const blocked=results.filter(r=>!r.eligible);
+    log(`Bundle audit: ${results.length} found; ${results.length-blocked.length} can be inspected; ${blocked.length} blocked.`,
+      blocked.length?'Blocked submissions will NOT be automatically replayed. See nextAction for explicit audit steps.':'');
+    return results;
+  }
+  function bundlePriority(item) {
+    // The search card's 'Saved in My Library' marker is a scheduling hint,
+    // NOT evidence of actual ownership. Prefer unmarked cards for Test ×1.
+    const prior=history[`bundle:${item.id}`]?.result || 'new';
+    const searchCardSaysSaved=/saved\s+in\s+my\s+library/i.test(item.name||'');
+    return (searchCardSaysSaved ? 100 : 0) +
+      (['verified','already'].includes(prior) ? 10 : 0);
   }
   function bundleReport() {
     collectBundles();
     const result = [...seenBundles.values()];
     console.table(result.map(b => ({
       name: b.name, id: b.id, url: `https://www.fab.com/bundles/${b.id}`,
-      status: history[`bundle:${b.id}`]?.result || 'new'
+      status: history[`bundle:${b.id}`]?.result || 'new',
+      eligibility: eligibility(b,{retrySkipped:true,retryFailed:true}).reason
     })));
-    log(`${result.length} Bundle(s) observed. Free bundles are queued for cart; checkout remains in Fab.`);
+    log(`${result.length} Bundle(s) observed. Claim batch will open and verify free Bundle checkouts.`);
     return { observed: result.length, bundles: result };
   }
   function status() {
@@ -146,8 +410,11 @@
     return { ...state, pageVisible: collect().length, discoveredThisSession: seenOnPage.size,
       processedThisSession: processedThisSession.size,
       bundlesVisible: collectBundles().length, bundlesObserved: seenBundles.size,
-      savedHistory: Object.keys(history).length,
-      bundleCartPending: Object.values(history).filter(h => h.kind === 'bundle' && h.result === 'carted').length };
+      savedHistory: Object.keys(history).length, savedBatch:savedBatch(),
+      eventLogEntries:journal.length,
+      bundleCartPending: Object.values(history).filter(h => h.kind === 'bundle' && h.result === 'carted').length,
+      bundleCheckoutPending: Object.values(history).filter(h => h.kind === 'bundle' &&
+        ['checkout_pending','checkout_uncertain'].includes(h.result)).length };
   }
   function preview() {
     const items = collect();
@@ -156,7 +423,7 @@
       history: history[x.id]?.result || 'new' })));
     log('Listings visible:', items.length, '| listings observed:', seenOnPage.size,
       '| bundles visible:', bundles.length, '| CSRF:', csrf() ? 'present' : 'missing');
-    if (bundles.length) log(`${bundles.length} Bundle(s) discovered; run a confirmed batch to add eligible free bundles to cart.`);
+    if (bundles.length) log(`${bundles.length} Bundle(s) discovered; Claim batch now processes listings AND free Bundle checkouts.`);
     refreshPanel();
     return { count: items.length + bundles.length, listings: items.length, observed: seenOnPage.size, bundles: bundles.length, csrfPresent: !!csrf() };
   }
@@ -218,6 +485,7 @@
   function connectionRecovered() {
     if (state.connection !== 'online') {
       state.recoveries++;
+      trace('info','network-recovered',null,'Fab GET request succeeded after network interruption');
       log('Fab GET succeeded; network connection restored. Resuming current resource.');
     }
     state.connection = 'online';
@@ -240,6 +508,7 @@
         if (e instanceof TypeError || e?.name === 'TypeError' || e?.name === 'AbortError' ||
             (e instanceof HttpError && [500, 502, 503, 504].includes(e.code))) {
           triggerStop();
+          trace('error','post-uncertain',null,`POST ${url} resulted in ${String(e.message||e)}`);
           throw new UnknownPostResultError(
             'POST result unknown after connection failure/timeout/server error. The asset may already be in My Library. ' +
             'Check it manually before attempting again; automatic POST retry is disabled.');
@@ -272,6 +541,7 @@
       }
     }
     state.connectionInterruptions++;
+    trace('warning','network-unavailable',null,`GET ${url} exhausted retries: ${state.lastNetworkIssue}`);
     state.connection = 'offline';
     state.pendingNetworkResource = url;
     warn('GET repeatedly failed. Suspected network/proxy interruption; automatic checks every 30s.',
@@ -504,6 +774,12 @@
     if (!token) { state.stop = true; throw Error('fab_csrftoken missing'); }
     const form = new FormData();
     form.append('offer_id', selected.offer.offerId);
+    // Persist a write-ahead marker BEFORE sending the Listing POST, so a
+    // reload cannot unknowingly submit it twice.
+    record(item,'listing_pending','Listing POST about to be sent; verify ownership before retrying',selected.tier,attribution);
+    checkpointStep(item,'listing_pending',{tier:selected.tier});
+    if(state.stop) throw new StoppedError();
+    trace('info','listing-post-pending',item,'Write-ahead marker persisted');
     const res = await request(`/i/listings/${item.id}/add-to-library`, {
       method: 'POST', body: form,
       headers: { Accept: 'application/json, text/plain, */*',
@@ -525,9 +801,9 @@
     return 'accepted';
   }
 
-  // Fab Bundles require checkout even when free. We only stage confirmed zero-cost
-  // bundle licenses in the cart. The human must review and complete the Fab order.
-  // No automatic checkout, no bypass of verification/EULA, no paid orders.
+  // Legacy optional cart helpers remain for manual review. Batch processing below
+  // now uses the official zero-price Checkout UI and verifies ownership.
+  // No CAPTCHA bypass, no paid orders and no automatic retry of a submitted checkout.
   class BundleReviewError extends Error {
     constructor(message) { super(message); this.name = 'BundleReviewError'; }
   }
@@ -687,6 +963,738 @@
     warn('Bundle skipped: cart price was not free:', item.name);
     return 'skipped';
   }
+  // v2.7: Unified search-page batch runner. A single reusable Fab window is opened
+  // synchronously by the panel's Claim batch click. If popups are blocked, use a
+  // visible same-origin iframe. No hand-written checkout API or CAPTCHA bypass.
+  function prepareBundleRunner() {
+    if (runner?.kind === 'window' && runner.win.closed) {runner=null;state.bundleRunner='idle';}
+    if (runner) return runner;
+    let popup = null;
+    try {
+      if (typeof window.open === 'function')
+        popup = window.open('about:blank', 'FabCollectorBundleRunner', 'width=1040,height=820');
+    } catch { /* Popup may be disabled by the browser. */ }
+    if (popup && !popup.closed) {
+      runner = {kind:'window', win:popup};
+      state.bundleRunner = 'window';
+      log('Bundle runner opened. The same window will be reused for every Bundle.');
+    } else {
+      const frame = document.createElement('iframe');
+      frame.id = 'fab-collector-bundle-frame';
+      frame.title = 'Fab Collector automatic free Bundle checkout runner';
+      frame.style.cssText = [
+        'position:fixed','left:12px','top:50px','width:min(760px,calc(100vw - 360px))',
+        'min-width:360px','height:min(670px,calc(100vh - 90px))',
+        'z-index:2147483643','background:#fff','border:3px solid #2563eb',
+        'box-shadow:0 6px 22px #0008'
+      ].join(';');
+      document.body.appendChild(frame);
+      runner = {kind:'iframe', frame};
+      state.bundleRunner = 'iframe';
+      warn('Popup was blocked; using a visible same-origin iframe. If Fab blocks framing, Bundle processing will stop safely.');
+    }
+    refreshPanel();
+    return runner;
+  }
+  function runnerDocument() {
+    if (!runner) return null;
+    try {
+      if (runner.kind === 'window') {
+        if (runner.win.closed) return null;
+        return runner.win.document;
+      }
+      return runner.frame.contentDocument;
+    } catch { return null; }
+  }
+  function runnerPathname() {
+    try {
+      if (runner?.kind === 'window') return runner.win.location.pathname;
+      return runner?.frame.contentWindow?.location.pathname || '';
+    } catch { return ''; }
+  }
+  function cancelRunnerWatch() {
+    if(runnerWatchTimer!==null) clearTimeout(runnerWatchTimer);
+    runnerWatchTimer=null;
+  }
+  function reconcileLateRunnerSuccess(item) {
+    const doc=runnerDocument();
+    if(!doc?.body || captchaVisibleIn(doc)) return false;
+    const currentId=runnerPathname().match(/^\/bundles\/([a-f\d-]{36})(?:\/|$)/i)?.[1];
+    if(currentId?.toLowerCase()!==item.id.toLowerCase()) return false;
+    if(!bundleDirectOwned(item,doc)) return false;
+    const old=history[`bundle:${item.id}`];
+    if(!['checkout_pending','checkout_uncertain'].includes(old?.result)) return false;
+    record(item,'verified','Official Bundle saved state appeared after delayed checkout verification',old.tier);
+    state.bundlesVerified++;
+    state.uncertain=Math.max(0,state.uncertain-1);
+    if(state.lastRun) state.lastRun={...state.lastRun,
+      uncertain:Math.max(0,(state.lastRun.uncertain||0)-1),
+      verified:(state.lastRun.verified||0)+1};
+    if(checkpoint) {
+      checkpoint.stats={...checkpoint.stats,
+        uncertain:Math.max(0,(checkpoint.stats?.uncertain||0)-1),
+        verified:(checkpoint.stats?.verified||0)+1};
+      saveCheckpoint(); // Leave remaining queued work intact; no duplicate submissions.
+    }
+    trace('info','bundle-late-verified',item,'Official saved state confirmed after checkout; closing runner');
+    log('BUNDLE VERIFIED AFTER DELAY:',item.name,'— closing finished Bundle window.');
+    finishRunner(true);
+    return true;
+  }
+  function watchLateRunnerSuccess(item) {
+    cancelRunnerWatch();
+    if(!runner || !item) return;
+    const watchedRunner=runner, since=Date.now();
+    const tick=()=>{
+      runnerWatchTimer=null;
+      if(runner!==watchedRunner || state.running) return;
+      if(watchedRunner.kind==='window' && watchedRunner.win.closed) {
+        runner=null; state.bundleRunner='idle';refreshPanel();return;
+      }
+      if(reconcileLateRunnerSuccess(item)) return;
+      if(Date.now()-since<120000) runnerWatchTimer=setTimeout(tick,1800);
+      else warn('Bundle still unconfirmed after late-saved observation; keeping its window open for review:',item.name);
+    };
+    runnerWatchTimer=setTimeout(tick,1800);
+  }
+  function finishRunner(force=false) {
+    if (!runner) return;
+    cancelRunnerWatch();
+    if (!force && (state.lastRun?.uncertain > 0 || state.lastRun?.bundleReview > 0 || state.stop)) {
+      warn('Keeping the Bundle runner open for manual review of this batch.');
+      return;
+    }
+    let closed=false;
+    try {
+      if (runner.kind === 'window') {
+        runner.win.close();
+        closed=!!runner.win.closed;
+      } else {
+        runner.frame.remove();
+        closed=true;
+      }
+    } catch { /* The browser may refuse to close a user-owned window. */ }
+    if(!closed) {
+      warn('Browser prevented automatic closing. The existing Bundle runner will be reused; close it manually if desired.');
+      return false;
+    }
+    runner=null;
+    state.bundleRunner='idle';
+    log('Bundle runner window closed automatically.');
+    refreshPanel();
+    return true;
+  }
+  async function navigateBundleRunner(item) {
+    if (!runner) prepareBundleRunner();
+    const url = new URL(`/bundles/${item.id}`, location.origin).href;
+    if (runner.kind === 'window' && runner.win.closed)
+      throw new BundleReviewError('Bundle runner window was closed; restart via Claim batch.');
+    try {
+      if (runner.kind === 'window') runner.win.location.assign(url);
+      else runner.frame.src=url;
+    } catch (e) { throw new BundleReviewError('Cannot navigate Bundle runner: '+e.message); }
+    const deadline=Date.now()+40000;
+    while (Date.now()<deadline) {
+      if (state.stop) throw new StoppedError();
+      await waitIfPaused();
+      const doc=runnerDocument();
+      const match=runnerPathname().match(/^\/bundles\/([a-f\d-]{36})(?:\/|$)/i);
+      if (doc?.body && match?.[1]?.toLowerCase()===item.id.toLowerCase() &&
+          doc.readyState!=='loading') return doc;
+      await sleep(300);
+    }
+    throw new BundleReviewError('Fab Bundle page could not load in the runner (iframe blocked, popup closed, or timeout).');
+  }
+  function bundleFromPage(doc, id) {
+    try {
+      const script=doc.getElementById('js-json-data-prefetched-data');
+      const data=JSON.parse(script?.textContent || '{}');
+      const listings=data?.initialState?.entities?.listings || {};
+      return listings[id] || Object.values(listings).find(x=>x?.uid===id || x?.id===id) || null;
+    } catch { return null; }
+  }
+  async function bundleMetadata(item, doc) {
+    const embedded=bundleFromPage(doc,item.id);
+    if (embedded?.licenses?.length) return embedded;
+    let lastError;
+    for (const endpoint of [`/i/listings/${item.id}`, `/i/bundles/${item.id}`]) {
+      try {
+        const response=await request(endpoint,{headers:{Accept:'application/json'}});
+        const json=await response.json();
+        const bundle=json?.listing || json?.bundle || json;
+        if (Array.isArray(bundle?.licenses) && bundle.licenses.length) return bundle;
+      } catch (e) {
+        if (state.stop) throw e;
+        lastError=e;
+      }
+    }
+    throw new BundleReviewError('Could not identify Bundle license tiers and prices from Fab metadata'+
+      (lastError ? ` (${lastError.message})` : '')+'.');
+  }
+  function freeBundleTierChoices(bundle, tier='professional', fallback=true) {
+    const order=tier==='professional' && fallback ? ['professional','personal'] : [tier];
+    const licenses=Array.isArray(bundle?.licenses)?bundle.licenses:[];
+    return order.flatMap(name=> {
+      const matches=licenses.filter(l => String(l?.slug||'').toLowerCase()===name &&
+        tierIsFree(l?.priceTier) && typeof l?.offerId==='string' && l.offerId.trim());
+      return matches.length===1 ? [{tier:name,offerId:matches[0].offerId, license:matches[0]}] : [];
+    });
+  }
+  function visibleCheckoutIn(doc) {
+    // Only use the official checkout iframe (not any "Add to My Library" button
+    // on a resource card). The iframe and its content must be same-origin.
+    const frames=[...doc.querySelectorAll('iframe')].filter(f=>{
+      try {return new URL(f.getAttribute('src')||'',doc.location?.href||location.href)
+        .pathname==='/payment/web/purchase';}catch{return false;}
+    });
+    if (frames.length!==1) return {status:'not-found'};
+    const frame=frames[0];
+    let checkoutDoc;
+    try {checkoutDoc=frame.contentDocument;}catch{}
+    if (!checkoutDoc?.body) return {status:'inaccessible'};
+    const buttons=checkoutUiButtons(checkoutDoc,/^add to library$/i);
+    if (buttons.length!==1) return {status:'waiting'};
+    const txt=(checkoutDoc.body.innerText || '').replace(/\u00a0/g,' ');
+    // Strict zero condition: the free message AND at least one explicit zero
+    // currency amount; reject if ANY displayed currency amount is non-zero.
+    const amounts=[...txt.matchAll(/(?:[$€£¥￥]|USD|JPY|EUR|GBP|CNY)\s*(\d[\d,.]*)/gi)]
+      .map(m=>Number(m[1].replace(/,/g,'')));
+    const saysFree=/this\s+is\s+free\b/i.test(txt);
+    const allZero=amounts.length>0 && amounts.every(x=>Number.isFinite(x)&&x===0);
+    const challenge=[...checkoutDoc.querySelectorAll('iframe')].some(f=>{
+      try {const r=f.getBoundingClientRect();
+        return /hcaptcha|recaptcha/i.test(f.getAttribute('src')||f.src||'') &&
+          checkoutUiVisible(f) && r.width>=250 && r.height>=240;
+      } catch {return false;}
+    }) || /verify you are human|complete the captcha|security challenge/i.test(txt);
+    return {status:'ready',doc:checkoutDoc,frame,button:buttons[0],saysFree,allZero,challenge,amounts};
+  }
+  function checkoutOfferVerified(frame, choices) {
+    // Fab's checkout URL encodes its selected offer. Never assume that the
+    // first free offer is Professional, nor rewrite the checkout URL.
+    let search='';
+    try {search=new URL(frame.getAttribute('src')||'',location.origin).searchParams.get('offers')||'';}
+    catch{return null;}
+    if (!search) return null;
+    const normalized=search.toLowerCase().replace(/-/g,'');
+    const matched=choices.filter(c=> normalized.includes(String(c.offerId).toLowerCase().replace(/-/g,'')));
+    return matched.length===1 ? matched[0] : null;
+  }
+  function captchaVisibleIn(root) {
+    // Passive detection only: do not inspect challenge images, click its controls,
+    // inject tokens or interact with cross-origin hCaptcha frames.
+    const visited=new Set();
+    function walk(doc,depth) {
+      if (!doc || visited.has(doc) || depth > 3) return false;
+      visited.add(doc);
+      const text=String(doc.body?.innerText||'');
+      if (/verify you are human|complete the captcha|security challenge|please complete (?:the )?verification/i.test(text)) return true;
+      for (const f of doc.querySelectorAll?.('iframe') || []) {
+        try {
+          const rect=f.getBoundingClientRect();
+          if (!checkoutUiVisible(f)) continue;
+          const src=f.getAttribute?.('src') || f.src || '';
+          // Hidden/invisible CAPTCHA widgets do not mean a challenge is active.
+          if (/hcaptcha|recaptcha/i.test(src) && rect.width>=240 && rect.height>=200)
+            return true;
+          // Only look into same-origin documents; cross-origin challenge is opaque.
+          if (depth < 3 && f.contentDocument?.body && walk(f.contentDocument,depth+1)) return true;
+        } catch { /* Cross-origin frames are intentionally not inspected. */ }
+      }
+      return false;
+    }
+    return walk(root,0);
+  }
+  async function waitForCaptchaClear(doc, phase, item=null) {
+    if (!captchaVisibleIn(doc)) return false;
+    state.captchaWaiting=true;
+    state.captchaPhase=phase;
+    state.captchaStartedAt=new Date().toISOString();
+    if (item && history[`bundle:${item.id}`]?.result !== 'checkout_pending') {
+      record(item,'captcha_waiting',`Human verification required at ${phase}; no checkout submitted.`);
+    }
+    if (item) checkpointStep(item, phase==='post-submit' ? 'checkout_pending' : 'captcha_waiting',
+      {captchaPhase:phase});
+    trace('warning','captcha-detected',item,`Waiting for human verification: ${phase}`);
+    warn('CAPTCHA detected. Waiting for you to complete Fab verification in the runner window; no automatic CAPTCHA interaction.');
+    refreshPanel();
+    // Give the page time to finish removing challenge frames. A closed modal
+    // is only a signal to RECHECK checkout; not evidence an order succeeded.
+    let clearedSince=null;
+    try {
+      while (!state.stop) {
+        await waitIfPaused();
+        if (state.stop) break;
+        if (captchaVisibleIn(doc)) clearedSince=null;
+        else if (clearedSince===null) clearedSince=Date.now();
+        else if (Date.now()-clearedSince>=1500) {
+          state.captchaResolutions++;
+          trace('info','captcha-cleared',item,
+            `Challenge no longer visible after ${phase}; rechecking official UI and amounts`);
+          log('Visible challenge cleared; rechecking Fab state before continuing.');
+          return true;
+        }
+        await sleep(650);
+      }
+      throw new StoppedError();
+    } finally {
+      state.captchaWaiting=false;
+      state.captchaPhase=null;
+      state.captchaStartedAt=null;
+      refreshPanel();
+    }
+  }
+  // v2.7.2: A Bundle can be free at the Personal tier but paid at the
+  // Professional tier. Selecting an eligible offer in metadata alone does
+  // not select Fab's on-page license control! Select the verified free tier
+  // in the official UI BEFORE clicking Buy now. Never choose by option order.
+  function licenseUiText(el) {
+    return String(el?.innerText || el?.textContent || el?.getAttribute?.('aria-label') || '')
+      .replace(/\u00a0/g,' ').replace(/\s+/g,' ').trim();
+  }
+  function visibleLicenseControl(doc) {
+    const controls = [...doc.querySelectorAll(
+      'select,button,[role="combobox"],[role="button"],[aria-haspopup="listbox"],[aria-haspopup="menu"]'
+    )].filter(checkoutUiVisible).filter(el => {
+      const label=licenseUiText(el);
+      return /select\s+a\s+licen[sc]e/i.test(label) ||
+        (/(personal|professional)/i.test(label) &&
+          (el.matches?.('select,[role="combobox"],[aria-haspopup="listbox"]') ||
+           el.getAttribute?.('aria-expanded') !== null && el.getAttribute?.('aria-expanded') !== undefined));
+    });
+    if (controls.length === 1) return controls[0];
+    if (controls.length > 1) throw new BundleReviewError('Multiple license selectors found; stop for manual review.');
+    // Some Fab builds use a clickable div with a small inner text span.
+    const textNode=[...doc.querySelectorAll('span,div')]
+      .find(el=>checkoutUiVisible(el) && el.children.length===0 &&
+        /^select\s+a\s+licen[sc]e$/i.test(licenseUiText(el)));
+    if (!textNode) return null;
+    const parent=textNode.closest('button,[role="combobox"],[role="button"],[aria-haspopup]')
+      || textNode.parentElement;
+    return parent && checkoutUiVisible(parent) ? parent : null;
+  }
+  // v2.7.3: Fab's license descriptions may contain an eligibility threshold
+  // such as "$100k of revenue". That is NOT a purchase price. Furthermore the
+  // dropdown may render both Personal and paid Professional inside one parent.
+  // Always scope price checks to exactly one license row before clicking.
+  function licenseTierMention(text, tier) {
+    return new RegExp('\\b'+tier+'\\b', 'i').test(text);
+  }
+  function isolatedLicenseText(el, tier) {
+    const text = licenseUiText(el);
+    const other = tier === 'personal' ? 'professional' : 'personal';
+    return licenseTierMention(text, tier) && !licenseTierMention(text, other) &&
+      !/select\s+a\s+licen[sc]e/i.test(text);
+  }
+  function displayedPaidPrices(text) {
+    // Only use positive explicit currency *amounts*; do not interpret $100k,
+    // $100K or $1m in the Personal/Professional eligibility description as a
+    // price. Final checkout remains an independent, mandatory zero check.
+    const amounts=[];
+    const re=/(?:[$€£¥￥]|USD|JPY|EUR|GBP|CNY)\s*(\d[\d,.]*)([kKmM])?(?![\p{L}\d])/giu;
+    for (const match of text.matchAll(re)) {
+      if (match[2]) continue; // revenue threshold like "$100k"
+      const amount=Number(match[1].replace(/,/g,''));
+      if (!Number.isFinite(amount) || amount > 0) amounts.push(amount);
+    }
+    return amounts;
+  }
+  function optionExplicitlyFree(text) {
+    return /\bfree\b|免费|無料/i.test(text) ||
+      /(?:[$€£¥￥]|USD|JPY|EUR|GBP|CNY)\s*0(?:[.,]00)?(?!\d)/i.test(text);
+  }
+  function safeFreeLicenseRow(el, tier) {
+    const text=licenseUiText(el);
+    return isolatedLicenseText(el,tier) && optionExplicitlyFree(text) &&
+      displayedPaidPrices(text).length===0;
+  }
+  function licenseRowCandidates(doc, tier) {
+    const candidates = [];
+    const seen = new Set();
+    const push = (el) => {
+      if (!el || seen.has(el) || !checkoutUiVisible(el)) return;
+      if (safeFreeLicenseRow(el,tier)) { seen.add(el); candidates.push(el); }
+    };
+    // Semantic options, when Fab exposes ARIA roles, are the first choice.
+    for (const el of doc.querySelectorAll(
+      '[role="option"],[role="menuitemradio"],[role="radio"],label,li,[data-radix-collection-item]'
+    )) {
+      if (isolatedLicenseText(el,tier)) {
+        let cur=el;
+        for(let depth=0;cur&&depth<6;cur=cur.parentElement,depth++) {
+          if (!isolatedLicenseText(cur,tier)) break; // do not climb into the paid sibling
+          if (safeFreeLicenseRow(cur,tier)) { push(cur); break; }
+        }
+      }
+    }
+    // Fab may instead use plain div-based custom cards with a decorative
+    // radio circle. Find the exact heading "Personal" / "Professional" and
+    // climb only far enough to include its own Free price, never the sibling.
+    const nodes=[...doc.querySelectorAll('span,div,p,strong,b,h3,h4,label')];
+    const headings=nodes.filter(el=>checkoutUiVisible(el) &&
+      licenseUiText(el).toLowerCase()===tier &&
+      ![...el.children||[]].some(child=>licenseUiText(child).toLowerCase()===tier));
+    for(const leaf of headings) {
+      let current=leaf;
+      for(let depth=0;current&&depth<8;current=current.parentElement,depth++) {
+        if (!isolatedLicenseText(current,tier)) break;
+        if (safeFreeLicenseRow(current,tier)) { push(current); break; }
+      }
+    }
+    // If the semantic and heading paths resolve to nested elements in the
+    // SAME row, keep the deepest candidate. Distinct rows are ambiguous.
+    return candidates.filter(el=> !candidates.some(other =>
+      el!==other && typeof el.contains==='function' && el.contains(other)));
+  }
+  function licenseRowClickTarget(row, tier) {
+    // Text and the clickable radio can be siblings inside one license card.
+    // Walk outward inside ONLY this tier's FREE card; never reach the parent
+    // that includes the paid sibling or the entire open dropdown.
+    let current=row;
+    for(let depth=0;current && depth<5;current=current.parentElement,depth++) {
+      if(!safeFreeLicenseRow(current,tier)) break;
+      const controls=[...current.querySelectorAll?.(
+        'input[type="radio"],[role="radio"],label[for]'
+      ) || []].filter(checkoutUiVisible).filter(el=>!el.disabled);
+      if(controls.length===1) return controls[0];
+      if(controls.length>1) break;
+    }
+    // Click on the specific FREE card. The click event bubbles to its parent
+    // label/card handler, but no click is sent to the surrounding dropdown.
+    return row;
+  }
+  function selectedTierConfirmed(doc,tier) {
+    // A click alone is insufficient; the closed selector's summary must show
+    // the requested tier AND an explicit free amount/label.
+    const control=visibleLicenseControl(doc);
+    if (!control) return false;
+    const label=licenseUiText(control);
+    if(!safeFreeLicenseRow(control,tier)) return false;
+    if(control.getAttribute?.('aria-expanded')==='true') return false;
+    return true;
+  }
+  async function selectFreeBundleLicenseUi(doc,choice,maxMs=12000) {
+    if (!choice || !['personal','professional'].includes(choice.tier))
+      throw new BundleReviewError('Free tier missing or unsupported; no Buy now click.');
+    await waitForCaptchaClear(doc,'license selection',state.activeBundleItem);
+    const control=visibleLicenseControl(doc);
+    if (!control) {
+      if (/select\s+a\s+licen[sc]e/i.test(doc.body?.innerText||''))
+        throw new BundleReviewError('Page requires a license, but the selector could not be located.');
+      return 'no-selector'; // Checkout offer-ID + zero-total still required.
+    }
+    const tier=choice.tier;
+    if (selectedTierConfirmed(doc,tier)) {
+      log('Bundle license already selected in Fab UI:',tier);
+      return 'already-selected';
+    }
+    // Native <select> support. Check ONLY the chosen option's text, not all
+    // price tiers together. The final offer-ID check protects correctness.
+    if (control.tagName?.toLowerCase() === 'select') {
+      const opts=[...control.options].filter(o=>isolatedLicenseText(o,tier));
+      if(opts.length!==1 || opts[0].disabled || !safeFreeLicenseRow(opts[0],tier))
+        throw new BundleReviewError('No uniquely FREE '+tier+' option in Fab native selector.');
+      control.value=opts[0].value;
+      const EventClass=doc.defaultView?.Event || Event;
+      control.dispatchEvent(new EventClass('input',{bubbles:true}));
+      control.dispatchEvent(new EventClass('change',{bubbles:true}));
+      if(control.value!==opts[0].value)
+        throw new BundleReviewError('Fab native license selector did not accept the chosen tier.');
+      log('Selected free Bundle license in Fab UI:',tier);
+      return 'selected';
+    }
+    // Custom dropdown. A previous attempt may have left it expanded.
+    if(control.getAttribute?.('aria-expanded')!=='true') control.click();
+    const deadline=Date.now()+maxMs;
+    let clicked=false;
+    while(Date.now()<deadline) {
+      if(state.stop) throw new StoppedError();
+      await waitIfPaused();
+      await waitForCaptchaClear(doc,'license selection',state.activeBundleItem);
+      if(clicked) {
+        if(selectedTierConfirmed(doc,tier)) {
+          log('Selected free Bundle license in Fab UI:',tier);
+          return 'selected';
+        }
+        await sleep(200);
+        continue; // Never click an order/option twice due to lag.
+      }
+      const rows=licenseRowCandidates(doc,tier);
+      if(rows.length>1)
+        throw new BundleReviewError('Multiple FREE '+tier+' license option rows found; no selection made.');
+      if(rows.length===1) {
+        const row=rows[0];
+        if(!safeFreeLicenseRow(row,tier))
+          throw new BundleReviewError('The '+tier+' license row is not explicitly free.');
+        const button=licenseRowClickTarget(row,tier);
+        clicked=true;
+        button.click();
+        continue;
+      }
+      await sleep(250);
+    }
+    throw new BundleReviewError(clicked
+      ? 'Fab did not confirm selected '+tier+' license in the page; no Buy now click.'
+      : 'Could not isolate one explicitly FREE '+tier+' option; no Buy now click.');
+  }
+  async function waitForBuyButton(doc,maxMs=26000) {
+    const deadline=Date.now()+maxMs;
+    while(Date.now()<deadline) {
+      if (state.stop) throw new StoppedError();
+      await waitIfPaused();
+      await waitForCaptchaClear(doc,'before Buy now',state.activeBundleItem);
+      const buttons=checkoutUiButtons(doc,/^buy now$/i);
+      if(buttons.length===1) return buttons[0];
+      if(buttons.length>1) throw new BundleReviewError('Multiple Buy now buttons; cannot choose safely.');
+      await sleep(350);
+    }
+    throw new BundleReviewError('Official Buy now button did not appear on the Bundle page.');
+  }
+  async function waitForCheckout(doc,maxMs=34000) {
+    const deadline=Date.now()+maxMs;
+    while(Date.now()<deadline) {
+      if (state.stop) throw new StoppedError();
+      await waitIfPaused();
+      await waitForCaptchaClear(doc,'checkout loading',state.activeBundleItem);
+      const result=visibleCheckoutIn(doc);
+      if(result.status==='inaccessible') throw new BundleReviewError('Checkout iframe is cross-origin or inaccessible.');
+      if(result.status==='ready') {
+        if (result.challenge) {await waitForCaptchaClear(doc,'checkout loading',state.activeBundleItem); continue;}
+        return result;
+      }
+      await sleep(350);
+    }
+    throw new BundleReviewError('Checkout did not display one unambiguous Add to library button.');
+  }
+  function bundleMemberIds(bundle) {
+    const raw=bundle?.bundledListings || bundle?.includedListings || [];
+    if(!Array.isArray(raw)) return [];
+    return [...new Set(raw.map(x=>typeof x==='string'?x:(x?.uid||x?.listingUid||x?.id||null))
+      .filter(id=>typeof id==='string'&&UUID.test(id)))];
+  }
+  // Only an authoritative all-member ownership response can count a Bundle
+  // as owned. Scanning whole-page text is unsafe: Fab displays "Some items
+  // are already saved in My Library" for Bundles that remain unclaimed.
+  async function inspectBundleMemberOwnership(bundle) {
+    const children = bundleMemberIds(bundle);
+    if (!children.length) return { owned:false, conclusive:false,
+      reason:'Bundle member IDs are unavailable; ownership not proven' };
+    let owned = 0;
+    for (let i=0; i<children.length; i+=20) {
+      const ids = children.slice(i,i+20);
+      const qs = ids.map(id=>'listing_ids='+encodeURIComponent(id)).join('&');
+      const res = await request(`/i/users/me/listings-states?${qs}`,
+        {headers:{Accept:'application/json'}});
+      const json = await res.json();
+      const rows = Array.isArray(json) ? json : Array.isArray(json?.results) ? json.results : null;
+      if (!rows) return {owned:false,conclusive:false,
+        reason:'Fab membership endpoint returned an unsupported structure'};
+      for (const id of ids) {
+        const found = rows.find(x=>[x?.uid,x?.listingId,x?.listingUid].includes(id));
+        if (!found) return {owned:false,conclusive:false,
+          reason:'Fab membership endpoint omitted one or more Bundle members'};
+        if (found.acquired || found.entitlementId) owned++;
+      }
+    }
+    return {owned:owned===children.length,ownedCount:owned,total:children.length,conclusive:true,
+      reason:owned===children.length
+        ? `Fab confirms ownership of all ${children.length} CHILD assets (not proof of purchasing this Bundle)`
+        : `Fab confirms only ${owned}/${children.length} Bundle child assets owned`};
+  }
+  function checkoutSuccessEvidence(doc) {
+    // Success views may remove the Add to library button, so inspect the
+    // official payment pane without requiring that button to still exist.
+    // Mere dismissal/closure is NOT evidence of a completed order.
+    const frames=[...doc.querySelectorAll('iframe')].filter(f=>{
+      try{return new URL(f.getAttribute('src')||'',doc.location?.href||location.href)
+        .pathname==='/payment/web/purchase';}catch{return false;}
+    });
+    if(frames.length!==1)return false;
+    let checkoutDoc;try{checkoutDoc=frames[0].contentDocument;}catch{return false;}
+    const txt=String(checkoutDoc?.body?.innerText||'');
+    return /\b(?:order (?:confirmed|complete)|purchase (?:successful|complete)|successfully added to (?:my|your|the) library|thank you for your order)\b/i.test(txt);
+  }
+  async function verifyBundleOwned(item,bundle,doc,before=null,maxMs=60000) {
+    let deadline=Date.now()+maxMs;
+    let last='Bundle checkout not verified';
+    while(Date.now()<deadline) {
+      if(state.stop) throw new StoppedError();
+      const captchaWaitStarted=Date.now();
+      await waitForCaptchaClear(doc,'post-submit',item);
+      deadline += Date.now()-captchaWaitStarted; // Do not count manual CAPTCHA time against verification.
+      const liveDoc=runnerDocument() || doc;
+      if(bundleDirectOwned(item,liveDoc))
+        return {owned:true,reason:'Official Bundle card/detail directly indicates saved after checkout'};
+      try {
+        const v=await inspectBundleMemberOwnership(bundle);
+        // Only newly granted child entitlements demonstrate that a checkout
+        // changed ownership. 7/7 before -> 7/7 after proves nothing.
+        if(v.owned && Number.isInteger(before?.ownedCount) &&
+           before.ownedCount < v.total && v.ownedCount > before.ownedCount)
+          return {owned:true,reason:`Bundle checkout granted ${v.ownedCount-before.ownedCount} new child entitlement(s); now ${v.ownedCount}/${v.total} owned`};
+        if(v.owned && checkoutSuccessEvidence(liveDoc))
+          return {owned:true,reason:'Official checkout reports success and all Bundle children are owned'};
+        last=v.reason+(v.owned ? '; all child assets were already owned, but Bundle purchase not independently proven' : '');
+      } catch(e) {
+        if(state.stop) throw e;
+        last='Entitlement check failed: '+String(e.message||e);
+      }
+      await sleep(1000);
+    }
+    return {owned:false,reason:last+'. Checkout outcome is uncertain; verify Fab/Epic order history before any retry'};
+  }
+  async function processBundleCheckout(item,opt) {
+    // Fully qualified same-origin Bundle page is opened automatically by the runner.
+    checkpointStep(item,'navigating');
+    const doc=await navigateBundleRunner(item);
+    checkpointStep(item,'metadata');
+    const metadata=await bundleMetadata(item,doc);
+    const choices=freeBundleTierChoices(metadata,opt.tier,opt.fallbackToPersonal);
+    if(!choices.length) {
+      state.bundlesSkipped++;
+      warn('Bundle skipped: no uniquely confirmed FREE Personal/Professional license:',item.name);
+      if(!opt.dryRun)record(item,'skipped','No unambiguous free Bundle license metadata');
+      return 'skipped';
+    }
+    if(opt.dryRun){
+      state.dryRuns++;
+      log('BUNDLE DRY RUN:',item.name,'preferred free tier:',choices[0].tier,'; no checkout sent');
+      return 'dryRun';
+    }
+    // A member card or partial-ownership banner is NOT Bundle ownership.
+    // Check the actual member entitlements; never trust whole-page text.
+    let ownership;
+    try { ownership=await inspectBundleMemberOwnership(metadata); }
+    catch(e) {
+      if(state.stop) throw e;
+      ownership={owned:false,conclusive:false,reason:'Ownership query unavailable: '+String(e.message||e)};
+    }
+    if (!ownership.conclusive) {
+      throw new BundleReviewError('Cannot conclusively check Bundle ownership before checkout: '+ownership.reason);
+    }
+    if(bundleDirectOwned(item,doc)) {
+      state.already++;
+      record(item,'verified','Official Bundle-level saved state displayed on search/detail UI',choices[0].tier);
+      log('Bundle saved by official UI:',item.name);
+      return 'already';
+    }
+    // Never override a *previously direct, official Bundle-level saved signal*
+    // just because a stale/partially loaded page now lacks its marker.
+    const previous=history[`bundle:${item.id}`];
+    if (['verified','already'].includes(previous?.result) &&
+        /Official Bundle (?:card|card\/detail|level).*saved/i.test(previous.note||'')) {
+      throw new BundleReviewError('A previously observed official Bundle saved state now conflicts with live UI; review before checkout.');
+    }
+    // Owning every child can happen without ever buying this Bundle (e.g.
+    // individually acquired free assets). Do not skip its official checkout.
+    log('Bundle ownership check:',item.name,ownership.reason,
+      '; Bundle card is not marked saved; checking zero-price Checkout.');
+    state.activeBundleItem=item;
+    await waitForCaptchaClear(doc,'before license selection',item);
+    checkpointStep(item,'selecting-license');
+    const licenseSelection=await selectFreeBundleLicenseUi(doc, choices[0]);
+    const buy=await waitForBuyButton(doc);
+    checkpointStep(item,'buy-now');
+    buy.click();
+    const checkout=await waitForCheckout(doc);
+    const selected=checkoutOfferVerified(checkout.frame,choices);
+    if(!selected) throw new BundleReviewError('Checkout offer ID is not one of the uniquely confirmed free license offers. No order submitted.');
+    // Some truly free Bundles have no license selector in the detail page:
+    // Fab itself chooses Personal in the official checkout, even when metadata
+    // also advertises a free Professional offer. Respect an EXPLICIT user
+    // fallbackToPersonal:true only in this no-selector case. A selected tier
+    // from a visible license control must never silently change at checkout.
+    // Every acceptable offer must still be present among the uniquely FREE
+    // metadata choices and independently pass the official zero-total check.
+    const fallbackCheckoutSelected=selected.offerId!==choices[0].offerId;
+    const safeNoSelectorPersonalFallback=fallbackCheckoutSelected &&
+      licenseSelection==='no-selector' && opt.fallbackToPersonal===true &&
+      choices[0].tier==='professional' && selected.tier==='personal' &&
+      choices.some(c=>c.tier==='personal' && c.offerId===selected.offerId);
+    if(fallbackCheckoutSelected && !safeNoSelectorPersonalFallback)
+      throw new BundleReviewError(
+        `Checkout selected ${selected.tier} while preferred free tier is ${choices[0].tier}; `+
+        `license control=${licenseSelection}, Personal fallback=${opt.fallbackToPersonal}. No order submitted.`);
+    if(safeNoSelectorPersonalFallback) {
+      warn('Fab checkout has no visible license selector and selected the also-free Personal offer; '+
+        'using explicitly permitted fallback rather than aborting:',item.name);
+      trace('warning','bundle-free-personal-fallback',item,
+        'No on-page tier selector; checkout Personal offer exactly matches known free metadata. Final zero-price check still required.');
+    }
+    if(!checkout.saysFree || !checkout.allZero || checkout.challenge)
+      throw new BundleReviewError('Checkout does not conclusively show a zero-total, challenge-free order. No order submitted.');
+    // Human verification may have appeared AFTER the initial amount check.
+    await waitIfPaused();
+    await waitForCaptchaClear(doc,'before submit',item);
+    if (state.stop) throw new StoppedError();
+    const finalCheckout=visibleCheckoutIn(doc);
+    if(finalCheckout.status!=='ready' || finalCheckout.challenge ||
+       !finalCheckout.saysFree || !finalCheckout.allZero ||
+       checkoutOfferVerified(finalCheckout.frame,choices)?.offerId!==selected.offerId)
+      throw new BundleReviewError('After verification, checkout offer or zero amount changed. No order submitted.');
+    // A single click is the authorized action requested by the user. Never
+    // retry this click if the network response or ownership is uncertain.
+    if (checkoutUiClicked.has(item.id) || history[`bundle:${item.id}`]?.result==='checkout_pending')
+      throw new UnknownPostResultError('Previous checkout submission may have occurred; verify ownership only.');
+    checkoutUiClicked.add(item.id);
+    record(item,'checkout_pending','Official zero-price checkout being submitted; awaiting library verification',selected.tier);
+    checkpointStep(item,'checkout_pending',{tier:selected.tier,preOwned:ownership.ownedCount,preTotal:ownership.total});
+    if(state.stop) throw new StoppedError();
+    trace('info','checkout-submitting',item,'Zero-total checkout recorded before single click');
+    finalCheckout.button.click();
+    log('Official FREE Bundle checkout clicked once:',item.name,`[${selected.tier}]`);
+    const verify=await verifyBundleOwned(item,metadata,doc,ownership);
+    if(verify.owned) {
+      state.bundlesVerified++;
+      record(item,'verified',verify.reason,selected.tier);
+      log('BUNDLE VERIFIED IN LIBRARY:',item.name,`[${selected.tier}]`);
+      return 'verified';
+    }
+    throw new UnknownPostResultError(verify.reason+'. Do not click checkout again without checking My Library.');
+  }
+
+  async function recoverPendingListing(item) {
+    // No automatic replay of Listing POST after a crash or ambiguous response.
+    const saved=history[item.id];
+    try {
+      const owned=await ownershipState(item.id);
+      if (owned) {
+        record(item,'already','Recovered Listing POST: ownership endpoint confirms acquired',saved?.tier||null);
+        return 'already';
+      }
+      throw new UnknownPostResultError('Listing ownership was not confirmed after restart');
+    } catch(e) {
+      if (e instanceof StoppedError) throw e;
+      record(item,'uncertain','Pending Listing POST after restart: '+String(e.message||e),saved?.tier||null);
+      throw new UnknownPostResultError('Pending Listing POST uncertain. No automatic retry.');
+    }
+  }
+  async function recoverPendingBundle(item) {
+    // A page reload can happen after a checkout click. NEVER replay that click.
+    trace('warning','checkout-recovery',item,'Verifying pending submission without opening checkout');
+    const saved=history[`bundle:${item.id}`];
+    let details;
+    try {
+      details=await bundleMetadata(item,{getElementById:()=>null});
+      const owned=await inspectBundleMemberOwnership(details);
+      const pending=checkpoint?.current;
+      const provenNew=Number.isInteger(pending?.preOwned) &&
+        Number.isInteger(pending?.preTotal) && pending.preOwned < pending.preTotal &&
+        owned.ownedCount > pending.preOwned && owned.owned;
+      if (provenNew || bundleDirectOwned(item)) {
+        record(item,'verified',provenNew ? `Recovered newly-granted child entitlements (${pending.preOwned} to ${owned.ownedCount})` :
+          'Official Bundle card shows saved after pending checkout',saved?.tier || null);
+        state.bundlesVerified++;
+        return 'verified';
+      }
+      throw new UnknownPostResultError(owned.reason+'; a child-only match or unknown pre-state cannot prove the checkout succeeded');
+    } catch(e) {
+      if (e instanceof StoppedError) throw e;
+      record(item,'checkout_uncertain','Pending checkout after restart: '+String(e.message||e),saved?.tier||null);
+      throw new UnknownPostResultError('Pending checkout could not be verified. Check My Library; do not submit again.');
+    }
+  }
+
   async function cartStatus() {
     const items = await fetchCart();
     const unknown = items.filter(x => cartUnitPrice(x) !== 0);
@@ -705,9 +1713,7 @@
     if (!summary.lines) { warn('Fab cart is empty. Nothing to check out.'); return; }
     if (!summary.allZero) { warn('Cart contains unknown/charged items. Review it manually; no checkout will be submitted.'); return; }
     // The human must review Fab's displayed final total and complete checkout.
-    if (confirm('Cart prices currently read as zero. Open Fab cart to review the final total and complete the official checkout yourself?')) {
-      location.assign('/cart');
-    }
+    location.assign('/cart');
   }
   async function verifyBundleCheckout() {
     if (state.running) { warn('Finish the batch before verifying checkout.'); return; }
@@ -780,7 +1786,7 @@
   }
   async function start({ limit = 1, delayMs = 3000, autoScroll = false,
     tier = 'professional', fallbackToPersonal = true,
-    dryRun = false, retrySkipped = true, retryFailed = true, retryOnlyFailed = false, includeBundles = true } = {}) {
+    dryRun = false, retrySkipped = true, retryFailed = true, retryOnlyFailed = false, includeBundles = true, onlyBundles = false, resumeCheckpoint = false } = {}) {
     if (state.running) return warn('A task is already running.');
     if (!Number.isInteger(limit) || limit < MIN_BATCH || limit > MAX_BATCH)
       throw Error(`limit must be an integer between ${MIN_BATCH} and ${MAX_BATCH}`);
@@ -789,44 +1795,126 @@
     if (!['professional','personal'].includes(tier)) throw Error('Unknown tier');
     if (typeof fallbackToPersonal !== 'boolean') throw Error('Invalid fallbackToPersonal');
     if (!dryRun && !csrf()) throw Error('Fab CSRF cookie unavailable; sign in.');
-    const policy = tier === 'professional' && fallbackToPersonal
-      ? 'free Professional; fallback to free Personal' : `free ${tier} only`;
-    if (typeof includeBundles !== 'boolean') throw Error('includeBundles must be boolean');
-    if (!confirm(`Fab Collector v${VERSION}\nUp to ${limit} items.\nPolicy: ${policy}.\n` +
-      (dryRun ? 'DRY RUN — no account changes.' : 'Ordinary assets: add to library. Free Bundles: stage in CART ONLY, with a separate human checkout.') +
-      (includeBundles ? '\nBundles enabled. Verify the final cart total is ZERO before checkout.' : '\nBundle handling disabled.') +
-      '\nContinue?')) return;
+    if (typeof includeBundles !== 'boolean' || typeof onlyBundles !== 'boolean') throw Error('Invalid Bundle options');
+    if (onlyBundles && !includeBundles) throw Error('onlyBundles requires includeBundles=true');
+    const restored = resumeCheckpoint ? loadCheckpoint() : null;
+    if (resumeCheckpoint && !restored) throw Error('No resumable v2.7.4+ checkpoint found.');
+    if (!dryRun && !resumeCheckpoint && loadCheckpoint())
+      throw Error('An unfinished saved batch exists. Click Resume saved batch, or Discard saved checkpoint to start a new batch.');
+    cancelRunnerWatch();
+    // Previous completed batches must not suppress a fresh ownership recheck.
+    // The durable history + checkpoint still prevent duplicate checkout POSTs.
+    if (!resumeCheckpoint) processedThisSession.clear();
+    // The Claim batch click itself authorizes this batch. No browser confirm dialogs.
+    // Open a reusable Bundle runner synchronously, while the click gesture is active.
+    if (includeBundles && !dryRun) prepareBundleRunner();
     Object.assign(state, { running: true, paused: false, stop: false, lastError: null,
       connection: 'online', nextCheckAt: null, pendingNetworkResource: null,
       batchLimit: limit, batchInspected: 0 });
     refreshPanel();
-    const stats = { inspected: 0, accepted: 0, already: 0, skipped: 0, failed: 0, uncertain: 0, dryRuns: 0, carted: 0, bundleReview: 0 };
-    const runSeen = new Set();
+    const defaults = { inspected:0, accepted:0, already:0, skipped:0, failed:0,
+      uncertain:0, dryRuns:0, verified:0, carted:0, bundleReview:0 };
+    const stats = restored ? {...defaults,...restored.stats} : defaults;
+    const runSeen = new Set(restored?.completed || []);
+    // Previous builds wrote pre-submit review failures into checkpoint.completed
+    // and then stopped. After fixing a UI/offer mismatch, "Resume saved batch"
+    // must be able to RE-INSPECT these safe, never-submitted Bundle attempts.
+    // Do not unlock checkout_pending / checkout_uncertain / any potentially
+    // submitted order: those stay in the completed set and history lock.
+    if (restored) {
+      let reopened=0;
+      for (const key of [...runSeen]) {
+        if (!key.startsWith('bundle:')) continue;
+        const result=history[key]?.result;
+        if (result!=='needs_review' && result!=='captcha_waiting') continue;
+        runSeen.delete(key);
+        processedThisSession.delete(key);
+        reopened++;
+        if (result==='needs_review') stats.bundleReview=Math.max(0,stats.bundleReview-1);
+      }
+      if (reopened) {
+        stats.inspected=Math.max(0,stats.inspected-reopened);
+        log(`Resume: reopened ${reopened} pre-submit Bundle review(s) for another safe inspection; `+
+          'uncertain/pending checkouts remain locked.');
+        trace('info','checkpoint-reopen-pre-submit',null,`${reopened} pre-submit Bundle reviews requeued`);
+      }
+    }
+    if (!dryRun) {
+      checkpoint = restored || {version:VERSION,options:{limit,delayMs,autoScroll,tier,
+        fallbackToPersonal,retrySkipped,retryFailed,retryOnlyFailed,includeBundles,onlyBundles},
+        queue:[],completed:[],current:null,stats:{...stats},createdAt:new Date().toISOString()};
+      if (restored) {
+        for (const item of restored.queue) {
+          if (item.kind==='bundle') seenBundles.set(item.id,item);
+          else seenOnPage.set(item.id,item);
+        }
+        // An interrupted pre-submit attempt is safe to re-inspect. A POST is not.
+        const pending=restored.current;
+        if (pending && !['checkout_pending','listing_pending'].includes(pending.phase)) {
+          stats.inspected=Math.max(0,stats.inspected-1);
+          processedThisSession.delete(`${pending.kind==='bundle'?'bundle:':''}${pending.id}`);
+        }
+        log(`Resuming saved batch: ${runSeen.size} completed, current ${pending?.id||'none'}.`);
+        trace('info','checkpoint-resumed',pending,`Recovered ${runSeen.size} completed items`);
+      }
+      checkpointQueue();
+      checkpoint.completed=[...runSeen];
+      checkpoint.stats={...stats};saveCheckpoint();
+    }
+    if (['checkout_pending','listing_pending'].includes(restored?.current?.phase)) {
+      // A POST may have occurred before refresh; ownership-only recovery.
+      const pending=restored.current;
+      const item={id:pending.id,name:pending.name,kind:pending.kind};
+      try {
+        const result=pending.phase==='checkout_pending' && item.kind==='bundle'
+          ? await recoverPendingBundle(item)
+          : pending.phase==='listing_pending' && item.kind==='listing'
+          ? await recoverPendingListing(item)
+          : (()=>{throw new UnknownPostResultError('Checkpoint type/phase mismatch');})();
+        if(result==='verified') stats.verified++;
+        if(result==='already') stats.already++;
+      } catch(e) {
+        stats.uncertain++;state.uncertain++;state.lastError=e.message;
+        state.stop=true;
+        trace('error','checkout-recovery',item,e.message);
+      }
+      runSeen.add(`${item.kind==='bundle'?'bundle:':''}${item.id}`);
+      if(checkpoint){checkpoint.completed=[...runSeen];checkpoint.current=null;
+        checkpoint.stats={...stats};saveCheckpoint();}
+    }
+    state.batchInspected=stats.inspected;
+    refreshPanel();
     let stalls = 0;
     let blockBundles = false;
+    let lastUncertainBundle = null;
     try {
       while (!state.stop && stats.inspected < limit) {
         await waitIfPaused();
         if (state.stop) break;
         collect();
         collectBundles();
-        const todo = [
-          ...seenOnPage.values(),
-          ...(includeBundles && !blockBundles ? seenBundles.values() : [])
-        ].filter(item => {
-          const key = item.kind === 'bundle' ? `bundle:${item.id}` : item.id;
-          if (runSeen.has(key)) return false;
-          const previous = history[key]?.result;
-          if (retryOnlyFailed) return previous === 'failed';
-          if (processedThisSession.has(key)) return false;
-          if (['accepted','already','verified','carted','uncertain','cart_uncertain'].includes(previous)) return false;
-          if (previous === 'skipped' && !retrySkipped) return false;
-          if (previous === 'failed' && !retryFailed) return false;
-          if (previous === 'needs_review' && !retrySkipped) return false;
-          return true;
-        });
+        if (!dryRun) checkpointQueue();
+        const candidates = [
+          ...(!onlyBundles ? seenOnPage.values() : []),
+          ...(includeBundles && !blockBundles
+            ? [...seenBundles.values()].sort((a,b)=>bundlePriority(a)-bundlePriority(b)) : [])
+        ];
+        const decisions=candidates.map(item=>({item,
+          result:eligibility(item,{retryOnlyFailed,retrySkipped,retryFailed},runSeen)}));
+        const todo=decisions.filter(x=>x.result.eligible).map(x=>x.item);
         if (!todo.length) {
-          if (!autoScroll || stalls >= 5) break;
+          // Make a zero-work run diagnosable instead of silently claiming success.
+          if (!autoScroll || stalls >= 5) {
+            const excluded=decisions.filter(x=>!x.result.eligible);
+            if (excluded.length) {
+              console.table(excluded.map(x=>({name:x.item.name,kind:x.item.kind,
+                history:x.result.previous,reason:x.result.reason})));
+              log(`No eligible resources: ${excluded.length} discovered resources excluded. See table above; no checkout was attempted.`);
+              trace('warning','batch-no-eligible',null,
+                excluded.map(x=>`${x.item.kind}:${x.result.previous}:${x.result.reason}`).slice(0,12).join(' | '));
+            } else log('No unprocessed resources were discovered on this page.');
+            break;
+          }
           const { grew, moved } = await scrollMore();
           stalls = (grew || moved) ? 0 : stalls + 1;
           refreshPanel();
@@ -840,28 +1928,48 @@
           runSeen.add(itemKey);
           if (!dryRun) processedThisSession.add(itemKey);
           stats.inspected++; state.inspected++;
+          if(!dryRun) {checkpointStep(item,'inspecting');
+            checkpoint.stats={...stats};saveCheckpoint();}
           state.batchInspected = stats.inspected;
           state.current = item.name;
           refreshPanel();
           try {
             const result = item.kind === 'bundle'
-              ? await processBundle(item, {tier, fallbackToPersonal, dryRun})
+              ? await processBundleCheckout(item, {tier, fallbackToPersonal, dryRun})
               : await processItem(item, { tier, fallbackToPersonal, dryRun });
             if (result === 'accepted') stats.accepted++;
             else if (result === 'already') stats.already++;
             else if (result === 'skipped') stats.skipped++;
             else if (result === 'dryRun') stats.dryRuns++;
+            else if (result === 'verified') stats.verified++;
             else if (result === 'carted') stats.carted++;
             else if (result === 'bundleReview') stats.bundleReview++;
           } catch (e) {
-            if (e instanceof StoppedError || (state.stop && e?.name === 'AbortError')) break;
+            if (e instanceof StoppedError || (state.stop && e?.name === 'AbortError')) {
+              if(!dryRun && history[itemKey]?.result==='checkout_pending')
+                trace('warning','stopped-with-pending-submit',item,'Never auto-resubmit after restart');
+              break;
+            }
             state.lastError = String(e?.message || e);
             if (e instanceof UnknownPostResultError) {
               stats.uncertain++; state.uncertain++;
-              if (!dryRun) record(item, item.kind === 'bundle' ? 'cart_uncertain' : 'uncertain', state.lastError);
+              if (!dryRun) record(item, item.kind === 'bundle' ? 'checkout_uncertain' : 'uncertain', state.lastError);
+              if(item.kind==='bundle') {lastUncertainBundle=item;triggerStop();}
               console.error(PREFIX, 'POST outcome UNCERTAIN; check your Fab cart/library before retrying:', item.name);
+            } else if (item.kind==='listing' && history[itemKey]?.result==='listing_pending') {
+              stats.uncertain++;state.uncertain++;triggerStop();
+              if(!dryRun) record(item,'uncertain','Listing POST may have been sent; do not automatically retry: '+state.lastError);
+              trace('error','listing-post-exception',item,state.lastError);
+              console.error(PREFIX,'Listing POST result UNKNOWN; not retrying:',item.name,state.lastError);
+            } else if (item.kind==='bundle' && history[itemKey]?.result==='checkout_pending') {
+              stats.uncertain++;state.uncertain++;triggerStop();
+              lastUncertainBundle=item;
+              if(!dryRun) record(item,'checkout_uncertain','Checkout may have been submitted; unexpected verification failure: '+state.lastError);
+              trace('error','post-submit-exception',item,state.lastError);
+              console.error(PREFIX,'Checkout result UNKNOWN; not retrying:',item.name,state.lastError);
             } else if (item.kind === 'bundle' && e instanceof BundleReviewError) {
               blockBundles = true;
+              triggerStop(); // Unknown amount, offer identity, or CAPTCHA: stop automatic actions.
               stats.bundleReview++; state.bundleNeedsReview++;
               if (!dryRun) record(item, 'needs_review', e.message);
               warn('Bundle needs manual review; skipping further bundles this run:', item.name, e.message);
@@ -871,6 +1979,11 @@
               console.error(PREFIX, item.name, state.lastError);
             }
           }
+          if (!dryRun && checkpoint) {
+            checkpoint.completed=[...new Set([...checkpoint.completed,itemKey])];
+            checkpoint.current=null;checkpoint.stats={...stats};saveCheckpoint();
+          }
+          state.activeBundleItem=null;
           refreshPanel();
           if (!state.stop) await responsiveWait(delayMs);
         }
@@ -880,17 +1993,51 @@
     } finally {
       state.running = false;
       state.current = null;
+      state.activeBundleItem=null;
       if (state.stop || state.connection !== 'online') {
         state.connection = state.stop ? 'stopped' : state.connection;
         state.nextCheckAt = null;
       }
       state.lastRun = { ...stats, limit, stopped: state.stop, at: new Date().toISOString() };
+      if(!dryRun && checkpoint){
+        checkpoint.stats={...stats};
+        if(!state.stop && !stats.uncertain && !stats.bundleReview) clearCheckpoint();
+        else saveCheckpoint();
+      }
       refreshPanel();
       log('Finished:', state.lastRun, 'Total status:', status());
-      if (stats.carted) warn(`${stats.carted} Bundle(s) staged in cart, NOT in My Library yet. Click Review cart, then complete Fab checkout manually.`);
+      if(includeBundles && !dryRun) {
+        // The official saved marker can appear just AFTER a slow / CAPTCHA-
+        // delayed checkout. Keep observing this single, previously submitted
+        // Bundle read-only; close its popup ONLY after verified, never on guess.
+        if(lastUncertainBundle && runner) {
+          if(!reconcileLateRunnerSuccess(lastUncertainBundle)) {
+            watchLateRunnerSuccess(lastUncertainBundle);
+            warn('Awaiting late official Bundle saved state (up to 2 min) before closing its window:',lastUncertainBundle.name);
+          }
+        } else if(!stats.bundleReview && !stats.uncertain && !state.stop) {
+          finishRunner();
+        }
+      }
+      if (stats.verified) log(`${stats.verified} Bundle(s) verified as acquired in My Library.`);
       else if (seenBundles.size && !includeBundles) warn(`${seenBundles.size} Bundle(s) observed but disabled for this batch.`);
     }
     return state.lastRun;
+  }
+  function discardSavedCheckpoint() {
+    if (state.running) throw Error('Stop the current batch before discarding its checkpoint.');
+    if(checkpoint) {
+      trace('warning','checkpoint-discarded',null,'User discarded saved queue; claim history is preserved');
+      clearCheckpoint();
+      refreshPanel();
+      log('Saved batch checkpoint discarded. Listing/Bundle history and uncertain submissions are retained.');
+    }
+  }
+  function resumeSavedBatch() {
+    if(state.running) return warn('A batch is still running.');
+    const saved=loadCheckpoint();
+    if(!saved) {warn('No saved batch checkpoint is available.');return null;}
+    return start({...saved.options,resumeCheckpoint:true});
   }
   function historySummary() {
     const counts = {}, byLicense = {};
@@ -923,7 +2070,7 @@
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)],
       { type: 'application/json' }));
     const a = document.createElement('a');
-    a.href = url; a.download = 'fab-collector-v2.6-history.json'; a.click();
+    a.href = url; a.download = 'fab-collector-v2.7.7-history.json'; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
   function exportCsv() {
@@ -939,7 +2086,7 @@
     const url = URL.createObjectURL(new Blob([csv], { type:'text/csv;charset=utf-8' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'fab-collector-v2.6-history.csv';
+    a.download = 'fab-collector-v2.7.7-history.csv';
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
@@ -972,7 +2119,7 @@
   }
   function clearSkipped() {
     if (state.running) throw Error('Stop current task first.');
-    if (!confirm('Remove only skipped/failed history entries? Accepted entries are retained.')) return;
+    // Explicit Clear skipped action; do not show a browser confirm dialog.
     let removed = 0;
     for (const [id, v] of Object.entries(history)) {
       if (['skipped','failed'].includes(v.result)) { delete history[id]; removed++; }
@@ -994,6 +2141,8 @@
     const bundleNotice = panel.querySelector('[data-fab-bundles]');
     const retryNowButton = panel.querySelector('[data-fab-check-now]');
     const cartNotice = panel.querySelector('[data-fab-cart-status]');
+    const captchaNotice = panel.querySelector('[data-fab-captcha]');
+    const savedNotice = panel.querySelector('[data-fab-checkpoint]');
     const includeBundlesBox = panel.querySelector('[data-fab-include-bundles]');
     const startButton = panel.querySelector('[data-fab-start]');
     const batchCount = panel.querySelector('[data-fab-limit]');
@@ -1002,18 +2151,25 @@
     if (totals) totals.textContent = `Recorded: Professional ${byLicense.professional || 0} · Personal ${byLicense.personal || 0} · CC-BY ${byLicense['cc-by'] || 0}`;
     if (bundleNotice) {
       const n = collectBundles().length;
-      bundleNotice.textContent = n ? `📦 ${n} Bundle(s) visible · staged ${state.bundlesCarted} · verified ${state.bundlesVerified}` : '';
+      bundleNotice.textContent = n ? `📦 ${n} Bundle(s) visible · verified ${state.bundlesVerified} · runner ${state.bundleRunner}` : '';
     }
-    if (cartNotice) cartNotice.textContent = `Cart: ${state.cartStatus} · staged this session ${bundleCartedInSession.size}; final checkout MUST be completed on Fab.`;
+    if (cartNotice) cartNotice.textContent = `Bundle auto-checkout: only explicit zero-total + matching free license; uncertain results are NOT counted as claimed.`;
+    if(captchaNotice) {
+      captchaNotice.hidden=!state.captchaWaiting;
+      captchaNotice.textContent=state.captchaWaiting
+        ? `⚠ CAPTCHA — Complete human verification in the Bundle runner. ${state.captchaPhase || ''}. The batch will resume automatically after the challenge closes.` : '';
+    }
+    if(savedNotice) savedNotice.textContent=checkpoint && !state.running
+      ? `Saved checkpoint: ${checkpoint.completed.length}/${checkpoint.options.limit} completed · Resume saved batch to continue.` : '';
     if (current) current.textContent = state.running
-      ? `${state.paused ? 'PAUSED' : state.connection === 'offline' ? 'WAITING FOR NETWORK' : 'RUNNING'}: ${state.current || 'loading'}`
+      ? `${state.captchaWaiting ? 'WAITING FOR CAPTCHA' : state.paused ? 'PAUSED' : state.connection === 'offline' ? 'WAITING FOR NETWORK' : 'RUNNING'}: ${state.current || 'loading'}`
       : `Idle · v${VERSION} · ${seenOnPage.size} listings + ${seenBundles.size} bundles seen`;
     if (progress) {
       const last = state.lastRun;
       progress.textContent = state.running
         ? `This batch: ${state.batchInspected} / ${state.batchLimit} inspected · ${Math.round(100 * state.batchInspected / (state.batchLimit || 1))}%`
         : last
-          ? `Last batch: ${last.inspected}/${last.limit || '?'} checked · ${last.accepted} library requests · ${last.carted} carted bundles · ${last.failed} failed${last.stopped ? ' (stopped)' : ''}`
+          ? `Last batch: ${last.inspected}/${last.limit || '?'} checked · ${last.accepted} library requests · ${last.verified} verified Bundles · ${last.failed} failed${last.stopped ? ' (stopped)' : ''}`
           : `Ready · ${Object.keys(history).length} saved history entries`;
     }
     if (network) {
@@ -1052,7 +2208,7 @@
   function showPanel() {
     if (panel?.isConnected) { panel.hidden = false; refreshPanel(); return; }
     panel = document.createElement('div');
-    panel.id = 'fab-collector-v26-panel';
+    panel.id = 'fab-collector-v27-panel';
     panel.style.cssText = [
       'position:fixed','right:16px','bottom:16px','width:325px','max-width:calc(100vw - 32px)',
       'padding:13px','border-radius:12px','z-index:2147483646','background:#19202b',
@@ -1079,6 +2235,11 @@
     bundleNotice.style.cssText = 'font-size:11px;color:#ffd27f;margin-bottom:7px;overflow-wrap:anywhere';
     const cartNotice = document.createElement('div'); cartNotice.dataset.fabCartStatus = '';
     cartNotice.style.cssText = 'font-size:11px;color:#93c5fd;margin-bottom:7px;overflow-wrap:anywhere';
+    const captchaNotice = document.createElement('div'); captchaNotice.dataset.fabCaptcha='';
+    captchaNotice.style.cssText='background:#4b3520;color:#ffe0a3;padding:8px;border:1px solid #d69e43;border-radius:6px;margin-bottom:8px';
+    captchaNotice.hidden=true;
+    const savedNotice = document.createElement('div');savedNotice.dataset.fabCheckpoint='';
+    savedNotice.style.cssText='font-size:11px;color:#a4e6cf;margin-bottom:6px';
     const settings = document.createElement('div');
     settings.style.cssText = 'display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:9px';
     const countLabel = document.createElement('label');
@@ -1103,7 +2264,7 @@
     bundleLabel.style.cssText = 'display:flex;gap:4px;align-items:center';
     const includeBundles = document.createElement('input');
     includeBundles.type = 'checkbox'; includeBundles.checked = true; includeBundles.dataset.fabIncludeBundles = '';
-    bundleLabel.append(includeBundles, document.createTextNode('Include free Bundles (cart only)'));
+    bundleLabel.append(includeBundles, document.createTextNode('Auto-claim verified FREE Bundles'));
     settings.append(countLabel,scrollLabel,bundleLabel);
     const limitError = document.createElement('div');
     limitError.dataset.fabLimitError = '';
@@ -1135,9 +2296,10 @@
     batchButton.dataset.fabStart = '';
     add('Preview',preview);
     add('Bundles',bundleReport);
+    add('Test Bundle ×1',() => start({limit:1,onlyBundles:true,includeBundles:true}));
     add('Check cart',cartStatus);
-    add('Review cart / checkout',openCart);
-    add('Verify Bundles',verifyBundleCheckout);
+    add('Review existing cart',openCart);
+    add('Verify cart Bundles',verifyBundleCheckout);
     add('Claim current FREE Bundle',() => claimCurrentFreeBundle());
     add('Dry run ×1',() => start({limit:1,dryRun:true}));
     add('Claim ×1',() => start({limit:1}));
@@ -1146,11 +2308,14 @@
     add('Stop',triggerStop);
     const checkNowButton = add('Check now',retryNow);
     checkNowButton.dataset.fabCheckNow = '';
+    add('Resume saved batch',resumeSavedBatch);
+    add('Discard saved checkpoint',discardSavedCheckpoint);
     add('Retry failed',retryFailedFromPage);
     add('Export JSON',exportHistory);
+    add('Export diagnostics',downloadDiagnostics);
     add('Export CSV',exportCsv);
     add('Hide',() => {panel.hidden=true;});
-    panel.append(title,current,count,totals,progress,network,retryDetails,bundleNotice,cartNotice,settings,limitError,buttons);
+    panel.append(title,current,count,totals,progress,network,retryDetails,bundleNotice,cartNotice,captchaNotice,savedNotice,settings,limitError,buttons);
     document.body.appendChild(panel);
     refreshPanel();
   }
@@ -1217,7 +2382,7 @@
     if(checkoutUiBusy) return warn('Free checkout UI check is already running.');
     if(checkoutUiClicked.has(bundleId)) return warn('The checkout button was already clicked in this page session. Verify ownership before retrying.');
     if(state.running) return warn('Wait until the current batch finishes.');
-    if (!dryRun && !confirm('This will click Buy now (if needed) and Add to library ONLY when Checkout explicitly confirms that the order is FREE (zero currency amount). Proceed?')) return;
+    // Direct user action authorizes zero-price checkout; no browser confirm dialog.
     checkoutUiBusy=true;
     try {
       let checkout=freeCheckoutMatch();
@@ -1244,15 +2409,17 @@
   }
   function hidePanel() { if (panel) panel.hidden = true; }
   window.fabCollector = {
-    version: VERSION, preview, start, status, report, specialReport, bundleReport,
+    version: VERSION, preview, start, status, report, specialReport, bundleReport, bundleAudit, approveBundleRetry,
     cartStatus, openCart, verifyBundleCheckout, claimCurrentFreeBundle,
-    exportHistory, exportCsv, history: () => ({...history}), diagnostics: () => [...diagnostics.values()],
+    exportHistory, exportCsv, downloadDiagnostics, eventLog, savedBatch, resumeSavedBatch, discardSavedCheckpoint,
+    history: () => ({...history}), diagnostics: () => [...diagnostics.values()],
     resetSession, clearSkipped, retryNow, retryFailedFromPage, showPanel, hidePanel,
     pause() { state.paused = true; log('Paused; current request may finish'); refreshPanel(); },
     resume() { state.paused = false; forceCheck = true; log('Resumed'); refreshPanel(); },
     stop() { triggerStop(); log('Stop requested'); },
-    dispose() { window.removeEventListener('online', onlineListener); panel?.remove(); }
+    dispose() { window.removeEventListener('online', onlineListener); finishRunner(true); panel?.remove(); }
   };
-  log(`v${VERSION} loaded. Use the panel's Claim batch button or call start() from the Console.`);
+  log(`v${VERSION} loaded. CAPTCHA requires human verification; the waiting batch will continue automatically.`);
+  if(checkpoint) log('Saved batch checkpoint detected. Use Resume saved batch to continue after a reload.');
   showPanel();
 })();
