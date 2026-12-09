@@ -1,127 +1,575 @@
 
 /**
- * Fab Batch Collector — community adaptation of Bathur's Fab Batch Add Enhanced
- * Original: https://gist.github.com/Bathur/4cc1ab17a2b09e706485eb95307ac73f
- * Unofficial; internal Fab endpoints may change. Review before use.
- * Paste into DevTools Console on www.fab.com. Does NOT auto-claim.
- * Commands: fabCollector.preview(), fabCollector.start({limit:1}),
- * fabCollector.pause(), fabCollector.resume(), fabCollector.stop(), fabCollector.status()
+ * Fab Batch Collector v2.0
+ * https://github.com/disini/fab-batch-collector
+ *
+ * Based on Fab Batch Add Enhanced by Bathur:
+ * https://gist.github.com/Bathur/4cc1ab17a2b09e706485eb95307ac73f
+ *
+ * Experimental. Unofficial Fab API integration.
+ * Does not automatically start collecting.
  */
 (() => {
-  'use strict';
-  if (location.hostname !== 'www.fab.com') {
-    console.error('[FabCollector] 仅在 https://www.fab.com 运行');
+  "use strict";
+
+  if (location.hostname !== "www.fab.com") {
+    console.error("[FabCollector] Open www.fab.com first.");
     return;
   }
-  if (window.fabCollector?.status().running) {
-    console.warn('[FabCollector] 已有任务运行，请先停止');
+
+  if (window.fabCollector?.status?.().running) {
+    console.warn("[FabCollector] Stop the existing task first.");
     return;
   }
-  const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
-  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  const state = { running:false, paused:false, stop:false, inspected:0, added:0, already:0, failed:0, skipped:0, lastError:null };
+
+  const VERSION = "2.0.0";
+  const PREFIX = "[FabCollector]";
+  const STORAGE = "fab-batch-collector-v2";
+  const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const log = (...args) => console.log(PREFIX, ...args);
+  const warn = (...args) => console.warn(PREFIX, ...args);
+
+  const state = {
+    running: false,
+    paused: false,
+    stop: false,
+    inspected: 0,
+    added: 0,
+    already: 0,
+    skipped: 0,
+    failed: 0,
+    lastError: null
+  };
+
   const processed = new Set();
-  const log = (...args) => console.log('[FabCollector]', ...args);
-  function csrf() {
-    const entry = document.cookie.split(';').map(s => s.trim()).find(s => s.startsWith('fab_csrftoken='));
-    return entry ? decodeURIComponent(entry.slice('fab_csrftoken='.length)) : null;
+  const failures = new Map();
+  const skipped = new Map();
+
+  function loadHistory() {
+    try {
+      const data = JSON.parse(localStorage.getItem(STORAGE) || "{}");
+      return data && typeof data === "object" ? data : {};
+    } catch {
+      return {};
+    }
   }
+
+  const history = loadHistory();
+
+  function saveHistory() {
+    try {
+      localStorage.setItem(STORAGE, JSON.stringify(history));
+    } catch (e) {
+      warn("Unable to save local history:", e.message);
+    }
+  }
+
+  function csrf() {
+    const cookie = document.cookie
+      .split(";")
+      .map(x => x.trim())
+      .find(x => x.startsWith("fab_csrftoken="));
+
+    return cookie
+      ? decodeURIComponent(cookie.slice("fab_csrftoken=".length))
+      : null;
+  }
+
   function collect() {
-    const map = new Map();
+    const result = new Map();
+
     document.querySelectorAll('a[href*="/listings/"]').forEach(a => {
       const path = new URL(a.href, location.href).pathname;
-      const id = path.match(/\/listings\/([a-f\d-]{36})(?:\/|$)/i)?.[1];
+      const id = path.match(/\/listings\/([a-f0-9-]{36})(?:\/|$)/i)?.[1];
+
       if (!id || !UUID.test(id)) return;
-      const card = a.closest('.nTa5u2sc');
+
+      const card = a.closest(".nTa5u2sc");
       if (!card) return;
-      const name = (a.textContent || a.getAttribute('aria-label') || id).trim().replace(/\s+/g, ' ').slice(0, 80);
-      map.set(id, {id, name});
+
+      const name = (
+        a.textContent ||
+        a.getAttribute("aria-label") ||
+        id
+      ).trim().replace(/\s+/g, " ").slice(0, 100);
+
+      result.set(id, { id, name });
     });
-    return [...map.values()];
+
+    return [...result.values()];
   }
-  function status() { return {...state, discovered:collect().length, processedThisSession:processed.size}; }
+
+  function status() {
+    return {
+      version: VERSION,
+      ...state,
+      discovered: collect().length,
+      processedThisSession: processed.size,
+      savedHistory: Object.keys(history).length,
+      failedItems: failures.size,
+      skippedItems: skipped.size
+    };
+  }
+
   function preview() {
     const items = collect();
-    console.table(items.slice(0, 20).map(x => ({name:x.name, id:x.id})));
-    log(`识别到 ${items.length} 个唯一资源；CSRF Cookie ${csrf() ? '存在' : '不存在'}；预览不会领取。`);
-    return {count:items.length, csrfPresent:!!csrf()};
+
+    console.table(items.slice(0, 30).map(item => ({
+      name: item.name,
+      id: item.id,
+      history: history[item.id]?.status || "new"
+    })));
+
+    log("Discovered:", items.length);
+    log("CSRF available:", !!csrf());
+    log("Saved history:", Object.keys(history).length);
+
+    return {
+      count: items.length,
+      csrfPresent: !!csrf()
+    };
   }
+
+  class HttpError extends Error {
+    constructor(status, message) {
+      super(message || `HTTP ${status}`);
+      this.status = status;
+    }
+  }
+
   async function request(url, options = {}) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
+    const timer = setTimeout(() => controller.abort(), 30000);
+
     try {
-      const response = await fetch(url, {credentials:'include', ...options, signal:controller.signal});
-      if (response.status === 401 || response.status === 403 || response.status === 429) {
+      const response = await fetch(url, {
+        credentials: "include",
+        ...options,
+        signal: controller.signal
+      });
+
+      if ([401, 403, 429].includes(response.status)) {
         state.stop = true;
-        throw new Error(`HTTP ${response.status}：认证失败或触发限流，已停止`);
+        throw new HttpError(
+          response.status,
+          `HTTP ${response.status}: task stopped`
+        );
       }
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+      if (!response.ok && response.status !== 409) {
+        throw new HttpError(response.status);
+      }
+
       return response;
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+    }
   }
-  function freeOffer(offers) {
-    if (!Array.isArray(offers)) return null;
-    const eligible = offers.filter(o => o && o.price === 0 && typeof o.offerId === 'string' && o.offerId.length > 0);
-    // Do not infer license tier from array order. If several offers exist, require manual review.
-    if (eligible.length !== 1) return null;
-    return eligible[0];
+
+  function numericPrice(value) {
+    if (typeof value === "number") {
+      return Number.isFinite(value) ? value : null;
+    }
+
+    if (typeof value === "string" && /^\d+(\.\d+)?$/.test(value.trim())) {
+      return Number(value);
+    }
+
+    if (value && typeof value === "object") {
+      for (const key of ["amount", "value"]) {
+        const n = numericPrice(value[key]);
+        if (n !== null) return n;
+      }
+    }
+
+    return null;
   }
+
+  function getOfferPrice(offer) {
+    for (const key of ["price", "finalPrice", "discountedPrice"]) {
+      if (offer[key] !== undefined && offer[key] !== null) {
+        return numericPrice(offer[key]);
+      }
+    }
+    return null;
+  }
+
+  function getOfferId(offer) {
+    const id = offer.offerId ?? offer.offer_id;
+    return typeof id === "string" && id.trim() ? id : null;
+  }
+
+  function licenseTier(offer) {
+    const fields = [
+      offer.licenseType,
+      offer.license_type,
+      offer.license?.type,
+      offer.license?.name,
+      offer.name,
+      offer.title
+    ].filter(x => typeof x === "string");
+
+    const text = fields.join(" ").toLowerCase();
+
+    if (/\bprofessional\b/.test(text)) return "professional";
+    if (/\bstandard\b/.test(text)) return "standard";
+    if (/\bpersonal\b/.test(text)) return "personal";
+
+    return "unknown";
+  }
+
+  function selectOffer(info) {
+    const offers = Array.isArray(info?.offers)
+      ? info.offers
+      : Array.isArray(info)
+        ? info
+        : null;
+
+    if (!offers) {
+      return { offer: null, reason: "Unsupported offers structure" };
+    }
+
+    const eligible = offers.filter(o =>
+      o &&
+      getOfferId(o) &&
+      getOfferPrice(o) === 0
+    );
+
+    if (!eligible.length) {
+      return { offer: null, reason: "No confirmed free offer" };
+    }
+
+    const unique = [...new Map(
+      eligible.map(o => [getOfferId(o), o])
+    ).values()];
+
+    if (unique.length === 1) {
+      return { offer: unique[0], reason: "Single free offer" };
+    }
+
+    // Never select an offer based only on its array position.
+    const professional = unique.filter(
+      o => licenseTier(o) === "professional"
+    );
+
+    if (professional.length === 1) {
+      return {
+        offer: professional[0],
+        reason: "Explicit Professional license"
+      };
+    }
+
+    const standard = unique.filter(
+      o => licenseTier(o) === "standard"
+    );
+
+    if (standard.length === 1) {
+      return {
+        offer: standard[0],
+        reason: "Explicit Standard license"
+      };
+    }
+
+    return {
+      offer: null,
+      reason: `Ambiguous free offers (${unique.length})`
+    };
+  }
+
+  function record(item, result, reason = "") {
+    history[item.id] = {
+      name: item.name,
+      status: result,
+      reason,
+      updatedAt: new Date().toISOString()
+    };
+    saveHistory();
+  }
+
   async function processItem(item) {
     const token = csrf();
-    if (!token) { state.stop = true; throw new Error('找不到 fab_csrftoken'); }
-    const headers = {'Accept':'application/json','X-CSRFToken':token,'X-Requested-With':'XMLHttpRequest'};
-    const priceResponse = await request(`/i/listings/${item.id}/prices-infos`, {headers});
-    const info = await priceResponse.json();
-    const offer = freeOffer(info?.offers);
-    if (!offer) { state.skipped++; log('跳过（没有唯一、可明确识别的免费报价）:',item.name); return; }
+
+    if (!token) {
+      state.stop = true;
+      throw new Error("Missing fab_csrftoken");
+    }
+
+    const headers = {
+      Accept: "application/json",
+      "X-CSRFToken": token,
+      "X-Requested-With": "XMLHttpRequest"
+    };
+
+    const response = await request(
+      `/i/listings/${item.id}/prices-infos`,
+      { headers }
+    );
+
+    const info = await response.json();
+    const selection = selectOffer(info);
+
+    if (!selection.offer) {
+      state.skipped++;
+      skipped.set(item.id, {
+        ...item,
+        reason: selection.reason
+      });
+
+      record(item, "skipped", selection.reason);
+      warn("Skipped:", item.name, selection.reason);
+      return;
+    }
+
     const form = new FormData();
-    form.append('offer_id',offer.offerId);
-    // Browser generates the multipart boundary; never set Content-Type manually.
-    const response = await fetch(`/i/listings/${item.id}/add-to-library`, {
-      method:'POST', credentials:'include', headers:{'Accept':'application/json, text/plain, */*','X-CSRFToken':token,'X-Requested-With':'XMLHttpRequest'}, body:form
-    });
-    if ([401,403,429].includes(response.status)) { state.stop = true; throw new Error(`HTTP ${response.status}：已停止`); }
-    if (response.status === 409) { state.already++; log('已在库中:',item.name); return; }
-    if (!response.ok) throw new Error(`领取失败 HTTP ${response.status}`);
+    form.append("offer_id", getOfferId(selection.offer));
+
+    const addResponse = await request(
+      `/i/listings/${item.id}/add-to-library`,
+      {
+        method: "POST",
+        headers: {
+          ...headers,
+          Accept: "application/json, text/plain, */*"
+        },
+        body: form
+      }
+    );
+
+    if (addResponse.status === 409) {
+      state.already++;
+      record(item, "already");
+      log("Already in library:", item.name);
+      return;
+    }
+
+    // HTTP success means request accepted, not independently
+    // verified in My Library.
     state.added++;
-    log('服务器接受加入库请求:',item.name,'（请在我的库中核实）');
+    record(item, "accepted", selection.reason);
+
+    log("Request accepted:", item.name, selection.reason);
   }
-  async function start({limit=1, delayMs=2000, autoScroll=false}={}) {
-    if (state.running) { log('任务已在运行'); return; }
-    if (!Number.isInteger(limit) || limit<1 || limit>500) throw new Error('limit 必须为 1～500 的整数');
-    if (!Number.isInteger(delayMs) || delayMs<1500) throw new Error('delayMs 不得小于 1500 毫秒');
-    if (!csrf()) throw new Error('找不到 fab_csrftoken，请确认已登录');
-    if (!confirm(`将在当前 Fab 页面尝试加入最多 ${limit} 个免费资源到你的库。是否继续？`)) return;
-    state.running=true; state.paused=false; state.stop=false; state.lastError=null;
-    let attempted=0, unchanged=0;
+
+  function findScrollable() {
+    const elements = [document.scrollingElement];
+
+    for (const el of document.querySelectorAll("main, section, div")) {
+      const style = getComputedStyle(el);
+
+      if (
+        /(auto|scroll)/.test(style.overflowY) &&
+        el.scrollHeight > el.clientHeight + 100 &&
+        el.clientHeight > 200
+      ) {
+        elements.push(el);
+      }
+    }
+
+    return elements
+      .filter(Boolean)
+      .sort((a, b) =>
+        (b.scrollHeight - b.clientHeight) -
+        (a.scrollHeight - a.clientHeight)
+      )[0] || document.scrollingElement;
+  }
+
+  async function scrollMore() {
+    const container = findScrollable();
+
+    const before = collect().length;
+    const oldTop = container.scrollTop;
+
+    container.scrollTop = container.scrollHeight;
+
+    if (container === document.scrollingElement) {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+    }
+
+    await sleep(2500);
+
+    return {
+      newItems: collect().length - before,
+      moved: container.scrollTop !== oldTop
+    };
+  }
+
+  async function start({
+    limit = 1,
+    delayMs = 2000,
+    autoScroll = false,
+    retrySkipped = false
+  } = {}) {
+    if (state.running) {
+      warn("Task already running");
+      return;
+    }
+
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw new Error("limit must be between 1 and 500");
+    }
+
+    if (!Number.isInteger(delayMs) || delayMs < 1500) {
+      throw new Error("delayMs must be at least 1500");
+    }
+
+    if (!csrf()) {
+      throw new Error("Missing CSRF cookie");
+    }
+
+    if (!confirm(`Process up to ${limit} Fab assets?`)) return;
+
+    state.running = true;
+    state.paused = false;
+    state.stop = false;
+    state.lastError = null;
+
+    let attempted = 0;
+    let emptyRounds = 0;
+
     try {
-      while (!state.stop && attempted<limit) {
-        const candidates=collect().filter(x=>!processed.has(x.id));
+      while (!state.stop && attempted < limit) {
+        const candidates = collect().filter(item => {
+          if (processed.has(item.id)) return false;
+
+          const previous = history[item.id]?.status;
+
+          if (previous === "accepted" || previous === "already") {
+            return false;
+          }
+
+          if (previous === "skipped" && !retrySkipped) {
+            return false;
+          }
+
+          return true;
+        });
+
         if (!candidates.length) {
-          if (!autoScroll || unchanged>=3) break;
-          const before=collect().length;
-          window.scrollTo(0,document.documentElement.scrollHeight);
-          await sleep(2000);
-          unchanged = collect().length===before ? unchanged+1 : 0;
+          if (!autoScroll || emptyRounds >= 4) break;
+
+          const result = await scrollMore();
+
+          emptyRounds = result.newItems > 0
+            ? 0
+            : emptyRounds + 1;
+
           continue;
         }
+
         for (const item of candidates) {
-          if (state.stop || attempted>=limit) break;
-          while (state.paused && !state.stop) await sleep(250);
+          if (state.stop || attempted >= limit) break;
+
+          while (state.paused && !state.stop) {
+            await sleep(250);
+          }
+
           if (state.stop) break;
-          processed.add(item.id); attempted++; state.inspected++;
-          try { await processItem(item); }
-          catch(e) { state.failed++; state.lastError=e.message; console.error('[FabCollector]',item.name,e.message); }
+
+          processed.add(item.id);
+          attempted++;
+          state.inspected++;
+
+          try {
+            await processItem(item);
+          } catch (error) {
+            state.failed++;
+            state.lastError = error.message;
+
+            failures.set(item.id, {
+              ...item,
+              error: error.message
+            });
+
+            record(item, "failed", error.message);
+            console.error(PREFIX, item.name, error.message);
+          }
+
           if (!state.stop) await sleep(delayMs);
         }
       }
-    } finally { state.running=false; log('本次结束',status()); }
+    } finally {
+      state.running = false;
+      log("Batch finished:", status());
+    }
   }
+
+  function report() {
+    const records = Object.entries(history).map(([id, value]) => ({
+      id,
+      ...value
+    }));
+
+    const counts = {};
+
+    for (const r of records) {
+      counts[r.status] = (counts[r.status] || 0) + 1;
+    }
+
+    console.table(counts);
+    return { counts, records };
+  }
+
+  function exportHistory() {
+    const json = JSON.stringify({
+      version: VERSION,
+      exportedAt: new Date().toISOString(),
+      records: history
+    }, null, 2);
+
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+
+    a.href = url;
+    a.download = "fab-collector-history.json";
+    a.click();
+
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function resetHistory() {
+    if (state.running) {
+      warn("Stop the running task first.");
+      return;
+    }
+
+    if (!confirm("Delete saved local collection history?")) return;
+
+    for (const key of Object.keys(history)) delete history[key];
+    localStorage.removeItem(STORAGE);
+    processed.clear();
+    failures.clear();
+    skipped.clear();
+
+    log("Local history cleared.");
+  }
+
   window.fabCollector = {
-    preview, start, status,
-    pause(){state.paused=true;log('已暂停（当前请求可能继续完成）');},
-    resume(){state.paused=false;log('继续');},
-    stop(){state.stop=true;state.paused=false;log('已请求停止（当前请求可能继续完成）');}
+    version: VERSION,
+    preview,
+    start,
+    status,
+    report,
+    exportHistory,
+    resetHistory,
+    failures: () => [...failures.values()],
+    skipped: () => [...skipped.values()],
+    pause() {
+      state.paused = true;
+      log("Paused");
+    },
+    resume() {
+      state.paused = false;
+      log("Resumed");
+    },
+    stop() {
+      state.stop = true;
+      state.paused = false;
+      log("Stop requested");
+    }
   };
-  log('已加载。先运行 fabCollector.preview()；确认后运行 fabCollector.start({limit:1})');
+
+  log(`v${VERSION} loaded. Run fabCollector.preview() first.`);
 })();
