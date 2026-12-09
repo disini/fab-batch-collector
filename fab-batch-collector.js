@@ -1,5 +1,5 @@
 /**
- * Fab Batch Collector v2.4.0 — unofficial, experimental
+ * Fab Batch Collector v2.5.0 — unofficial, experimental
  * https://github.com/disini/fab-batch-collector
  * Adapted from Bathur's Fab Batch Add Enhanced:
  * https://gist.github.com/Bathur/4cc1ab17a2b09e706485eb95307ac73f
@@ -9,7 +9,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '2.4.0';
+  const VERSION = '2.5.0';
   const PREFIX = '[FabCollector]';
   const HISTORY_KEY = 'fab-batch-collector-v2.1-history';
   const V2_KEY = 'fab-batch-collector-v2';
@@ -30,12 +30,17 @@
   document.getElementById('fab-collector-v23-panel')?.remove();
   document.getElementById('fab-collector-v231-panel')?.remove();
   document.getElementById('fab-collector-v24-panel')?.remove();
+  document.getElementById('fab-collector-v25-panel')?.remove();
+  if (typeof window.fabCollector?.dispose === 'function') window.fabCollector.dispose();
 
   const state = {
     version: VERSION, running: false, paused: false, stop: false,
     inspected: 0, accepted: 0, already: 0, skipped: 0, failed: 0,
     dryRuns: 0, lastError: null, current: null, lastRun: null,
     batchLimit: 0, batchInspected: 0,
+    connection: 'online', getRetries: 0, recoveryChecks: 0,
+    connectionInterruptions: 0, recoveries: 0, uncertain: 0,
+    nextCheckAt: null, lastNetworkIssue: null, pendingNetworkResource: null,
     licenseCounts: { professional: 0, personal: 0, 'cc-by': 0 }
   };
   const processedThisSession = new Set();
@@ -43,6 +48,16 @@
   const aborts = new Set();
   const history = {};
   const diagnostics = new Map();
+  const NETWORK = { getRetries: 2, getDelayMs: [1500, 4000], probeMs: 30000, requestTimeoutMs: 30000 };
+  const MIN_BATCH = 1;
+  const MAX_BATCH = 99999;
+  let forceCheck = false;
+  let panel;
+  const onlineListener = () => {
+    forceCheck = true;
+    if (state.connection === 'offline') log('Browser online signal received; verifying Fab with a GET.');
+  };
+  window.addEventListener('online', onlineListener);
 
   function readJSON(key) {
     try {
@@ -110,16 +125,50 @@
   }
 
   class HttpError extends Error {
-    constructor(code) { super(`HTTP ${code}`); this.code = code; }
+    constructor(code) { super(`HTTP ${code}`); this.name = 'HttpError'; this.code = code; }
   }
-  async function request(url, opts = {}) {
+  class StoppedError extends Error {
+    constructor() { super('Task stopped'); this.name = 'StoppedError'; }
+  }
+  class UnknownPostResultError extends Error {
+    constructor(message) { super(message); this.name = 'UnknownPostResultError'; }
+  }
+  // Chrome does not expose net::ERR_PROXY_CONNECTION_FAILED to page JavaScript.
+  // Repeated same-origin GET failures are a network/proxy *suspect*, not proof.
+  function temporaryGetError(e) {
+    return e?.name === 'AbortError' || (e instanceof TypeError || e?.name === 'TypeError') ||
+      (e instanceof HttpError && [500, 502, 503, 504].includes(e.code));
+  }
+  function describeError(e) {
+    if (e?.name === 'AbortError') return 'GET timeout';
+    if (e instanceof TypeError || e?.name === 'TypeError') return 'GET connection failed (network/proxy suspected)';
+    return String(e?.message || e);
+  }
+  function triggerStop() {
+    state.stop = true;
+    state.paused = false;
+    for (const controller of aborts) controller.abort(); // GET only; never abort an uncertain POST.
+    refreshPanel();
+  }
+  async function responsiveWait(ms, allowImmediate = false) {
+    const deadline = Date.now() + ms;
+    while (!state.stop) {
+      if (state.paused) { await sleep(200); continue; }
+      if (allowImmediate && forceCheck) { forceCheck = false; return; }
+      if (Date.now() >= deadline) return;
+      await sleep(Math.min(250, Math.max(1, deadline - Date.now())));
+      if (state.connection === 'offline') refreshPanel();
+    }
+    throw new StoppedError();
+  }
+  async function fetchOnce(url, opts = {}, method = 'GET') {
     const controller = new AbortController();
-    aborts.add(controller);
-    const timeout = setTimeout(() => controller.abort(), 30000);
+    if (method === 'GET') aborts.add(controller);
+    const timeout = setTimeout(() => controller.abort(), NETWORK.requestTimeoutMs);
     try {
       const res = await fetch(url, { credentials: 'include', ...opts, signal: controller.signal });
       if ([401, 403, 429].includes(res.status)) {
-        state.stop = true;
+        triggerStop(); // Access or rate-limit error: do not retry or wait for recovery.
         throw new HttpError(res.status);
       }
       if (!res.ok && res.status !== 409) throw new HttpError(res.status);
@@ -128,6 +177,100 @@
       clearTimeout(timeout);
       aborts.delete(controller);
     }
+  }
+  function connectionRecovered() {
+    if (state.connection !== 'online') {
+      state.recoveries++;
+      log('Fab GET succeeded; network connection restored. Resuming current resource.');
+    }
+    state.connection = 'online';
+    state.nextCheckAt = null;
+    state.pendingNetworkResource = null;
+    forceCheck = false;
+    refreshPanel();
+  }
+  async function request(url, opts = {}) {
+    const method = String(opts.method || 'GET').toUpperCase();
+    if (method !== 'GET') {
+      // POST may have reached the server even if the response is lost.
+      // NEVER automatically retry a failed POST.
+      try {
+        return await fetchOnce(url, opts, method);
+      } catch (e) {
+        if (e instanceof StoppedError) throw e;
+        // 5xx after POST may hide a completed write, so mark it uncertain.
+        if (e instanceof HttpError && ![500, 502, 503, 504].includes(e.code)) throw e;
+        if (e instanceof TypeError || e?.name === 'TypeError' || e?.name === 'AbortError' ||
+            (e instanceof HttpError && [500, 502, 503, 504].includes(e.code))) {
+          triggerStop();
+          throw new UnknownPostResultError(
+            'POST result unknown after connection failure/timeout/server error. The asset may already be in My Library. ' +
+            'Check it manually before attempting again; automatic POST retry is disabled.');
+        }
+        throw e;
+      }
+    }
+    let lastError = null;
+    for (let attempt = 0; attempt <= NETWORK.getRetries; attempt++) {
+      await waitIfPaused();
+      if (state.stop) throw new StoppedError();
+      if (attempt > 0) {
+        state.getRetries++;
+        state.connection = 'retrying';
+        state.pendingNetworkResource = url;
+        log(`Retrying GET (${attempt}/${NETWORK.getRetries}):`, url);
+        refreshPanel();
+        await responsiveWait(NETWORK.getDelayMs[attempt - 1]);
+      }
+      try {
+        const result = await fetchOnce(url, opts, 'GET');
+        connectionRecovered();
+        return result;
+      } catch (e) {
+        if (state.stop) throw e instanceof HttpError ? e : new StoppedError();
+        if (!temporaryGetError(e)) throw e; // HTTP 404/400 etc: do not network-loop.
+        lastError = e;
+        state.lastNetworkIssue = describeError(e);
+        refreshPanel();
+      }
+    }
+    state.connectionInterruptions++;
+    state.connection = 'offline';
+    state.pendingNetworkResource = url;
+    warn('GET repeatedly failed. Suspected network/proxy interruption; automatic checks every 30s.',
+      state.lastNetworkIssue);
+    // Probe the SAME failed GET, not an unrelated CDN asset or navigator.onLine alone.
+    while (!state.stop) {
+      state.connection = 'offline';
+      state.nextCheckAt = Date.now() + NETWORK.probeMs;
+      refreshPanel();
+      await responsiveWait(NETWORK.probeMs, true);
+      await waitIfPaused();
+      if (state.stop) throw new StoppedError();
+      state.connection = 'checking';
+      state.nextCheckAt = null;
+      state.recoveryChecks++;
+      refreshPanel();
+      try {
+        const result = await fetchOnce(url, opts, 'GET');
+        connectionRecovered();
+        return result;
+      } catch (e) {
+        if (state.stop) throw e instanceof HttpError ? e : new StoppedError();
+        if (!temporaryGetError(e)) {
+          // If the restored server rejects this resource with a non-transient
+          // HTTP status, resume normal error handling instead of polling forever.
+          state.connection = 'online';
+          state.nextCheckAt = null;
+          refreshPanel();
+          throw e;
+        }
+        lastError = e;
+        state.lastNetworkIssue = describeError(e);
+        warn('Fab GET still unavailable; leaving batch paused until next connectivity check.');
+      }
+    }
+    throw lastError || new StoppedError();
   }
   function listingData(html, id) {
     const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -272,11 +415,11 @@
     return { author, licenseUrl: link?.href || '' };
   }
   async function processItem(item, opt) {
-    const [pageRes, priceRes] = await Promise.all([
-      request(item.url, { headers: { Accept: 'text/html' } }),
-      request(`/i/listings/${item.id}/prices-infos`, { headers: { Accept: 'application/json' } })
-    ]);
+    // Sequential GETs keep connection-recovery checks serialized.
+    const pageRes = await request(item.url, { headers: { Accept: 'text/html' } });
     const html = await pageRes.text();
+    const priceRes = await request(`/i/listings/${item.id}/prices-infos`,
+      { headers: { Accept: 'application/json' } });
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const listing = listingData(html, item.id);
     const attribution = attributionInfo(listing, doc);
@@ -318,6 +461,8 @@
       log('Already in My Library:', item.name);
       return 'already';
     }
+    await waitIfPaused();
+    if (state.stop) return 'stopped';
     const token = csrf();
     if (!token) { state.stop = true; throw Error('fab_csrftoken missing'); }
     const form = new FormData();
@@ -366,7 +511,7 @@
         moved = true;
       }
     }
-    await sleep(1200);
+    await responsiveWait(1200);
     collect();
     return { grew: seenOnPage.size > before, moved };
   }
@@ -375,10 +520,10 @@
   }
   async function start({ limit = 1, delayMs = 3000, autoScroll = false,
     tier = 'professional', fallbackToPersonal = true,
-    dryRun = false, retrySkipped = true, retryFailed = true } = {}) {
+    dryRun = false, retrySkipped = true, retryFailed = true, retryOnlyFailed = false } = {}) {
     if (state.running) return warn('A task is already running.');
-    if (!Number.isInteger(limit) || limit < 1 || limit > 500)
-      throw Error('limit must be an integer between 1 and 500');
+    if (!Number.isInteger(limit) || limit < MIN_BATCH || limit > MAX_BATCH)
+      throw Error(`limit must be an integer between ${MIN_BATCH} and ${MAX_BATCH}`);
     if (!Number.isInteger(delayMs) || delayMs < 1500)
       throw Error('delayMs must be an integer >= 1500');
     if (!['professional','personal'].includes(tier)) throw Error('Unknown tier');
@@ -390,9 +535,10 @@
       (dryRun ? 'DRY RUN — nothing added.' : 'Real add-to-library requests WILL be sent.') +
       '\nContinue?')) return;
     Object.assign(state, { running: true, paused: false, stop: false, lastError: null,
+      connection: 'online', nextCheckAt: null, pendingNetworkResource: null,
       batchLimit: limit, batchInspected: 0 });
     refreshPanel();
-    const stats = { inspected: 0, accepted: 0, already: 0, skipped: 0, failed: 0, dryRuns: 0 };
+    const stats = { inspected: 0, accepted: 0, already: 0, skipped: 0, failed: 0, uncertain: 0, dryRuns: 0 };
     const runSeen = new Set();
     let stalls = 0;
     try {
@@ -401,9 +547,11 @@
         if (state.stop) break;
         collect();
         const todo = [...seenOnPage.values()].filter(item => {
-          if (runSeen.has(item.id) || processedThisSession.has(item.id)) return false;
+          if (runSeen.has(item.id)) return false;
           const previous = history[item.id]?.result;
-          if (previous === 'accepted' || previous === 'already') return false;
+          if (retryOnlyFailed) return previous === 'failed';
+          if (processedThisSession.has(item.id)) return false;
+          if (previous === 'accepted' || previous === 'already' || previous === 'uncertain') return false;
           if (previous === 'skipped' && !retrySkipped) return false;
           if (previous === 'failed' && !retryFailed) return false;
           return true;
@@ -432,19 +580,31 @@
             else if (result === 'skipped') stats.skipped++;
             else if (result === 'dryRun') stats.dryRuns++;
           } catch (e) {
-            if (state.stop && e?.name === 'AbortError') break;
-            stats.failed++; state.failed++;
+            if (e instanceof StoppedError || (state.stop && e?.name === 'AbortError')) break;
             state.lastError = String(e?.message || e);
-            if (!dryRun) record(item, 'failed', state.lastError);
-            console.error(PREFIX, item.name, state.lastError);
+            if (e instanceof UnknownPostResultError) {
+              stats.uncertain++; state.uncertain++;
+              if (!dryRun) record(item, 'uncertain', state.lastError);
+              console.error(PREFIX, 'POST outcome UNCERTAIN; check My Library before retrying:', item.name);
+            } else {
+              stats.failed++; state.failed++;
+              if (!dryRun) record(item, 'failed', state.lastError);
+              console.error(PREFIX, item.name, state.lastError);
+            }
           }
           refreshPanel();
-          if (!state.stop) await sleep(delayMs);
+          if (!state.stop) await responsiveWait(delayMs);
         }
       }
+    } catch (e) {
+      if (!(e instanceof StoppedError)) throw e;
     } finally {
       state.running = false;
       state.current = null;
+      if (state.stop || state.connection !== 'online') {
+        state.connection = state.stop ? 'stopped' : state.connection;
+        state.nextCheckAt = null;
+      }
       state.lastRun = { ...stats, limit, stopped: state.stop, at: new Date().toISOString() };
       refreshPanel();
       log('Finished:', state.lastRun, 'Total status:', status());
@@ -482,7 +642,7 @@
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)],
       { type: 'application/json' }));
     const a = document.createElement('a');
-    a.href = url; a.download = 'fab-collector-v2.4-history.json'; a.click();
+    a.href = url; a.download = 'fab-collector-v2.5-history.json'; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
   function exportCsv() {
@@ -498,7 +658,7 @@
     const url = URL.createObjectURL(new Blob([csv], { type:'text/csv;charset=utf-8' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'fab-collector-v2.4-history.csv';
+    a.download = 'fab-collector-v2.5-history.csv';
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
@@ -506,6 +666,27 @@
     if (state.running) throw Error('Stop the current task first.');
     processedThisSession.clear();
     log('Session processed set cleared; persistent history kept.');
+  }
+  function retryFailedFromPage() {
+    const ids = new Set([...seenOnPage.keys(), ...collect().map(x => x.id)]);
+    const failedOnPage = [...ids].filter(id => history[id]?.result === 'failed').length;
+    if (!failedOnPage) {
+      warn('No failed items are currently discovered on this Fab results page. Scroll to their results or use a matching filter first.');
+      return;
+    }
+    log(`${failedOnPage} failed resources are discovered. Only failed GET/HTTP resources are eligible; uncertain POST outcomes excluded.`);
+    return start({ limit: Math.min(MAX_BATCH, failedOnPage), autoScroll: false,
+      tier: 'professional', fallbackToPersonal: true, retryOnlyFailed: true, delayMs: 3000 });
+  }
+  function retryNow() {
+    if (!state.running || !['offline','retrying','checking'].includes(state.connection)) {
+      log('No active network recovery check.');
+      return;
+    }
+    if (state.paused) { warn('Task is paused. Press Resume before checking the network.'); return; }
+    forceCheck = true;
+    log('Network check requested; same failed GET will be checked.');
+    refreshPanel();
   }
   function clearSkipped() {
     if (state.running) throw Error('Stop current task first.');
@@ -520,20 +701,22 @@
     refreshPanel();
   }
 
-  let panel;
   function refreshPanel() {
     if (!panel?.isConnected) return;
     const current = panel.querySelector('[data-fab-current]');
     const counters = panel.querySelector('[data-fab-counters]');
     const totals = panel.querySelector('[data-fab-tiers]');
     const progress = panel.querySelector('[data-fab-progress]');
+    const network = panel.querySelector('[data-fab-network]');
+    const retryDetails = panel.querySelector('[data-fab-retries]');
+    const retryNowButton = panel.querySelector('[data-fab-check-now]');
     const startButton = panel.querySelector('[data-fab-start]');
     const batchCount = panel.querySelector('[data-fab-limit]');
-    if (counters) counters.textContent = `Checked ${state.inspected} · Accepted ${state.accepted} · Already ${state.already} · Skipped ${state.skipped} · Failed ${state.failed}`;
-    const { byLicense } = historySummary();
+    const { counts: historyCounts, byLicense } = historySummary();
+    if (counters) counters.textContent = `Checked ${state.inspected} · Accepted ${state.accepted} · Already ${state.already} · Skipped ${state.skipped} · Failed ${state.failed} (saved ${historyCounts.failed || 0}) · Uncertain ${state.uncertain} (saved ${historyCounts.uncertain || 0})`;
     if (totals) totals.textContent = `Recorded: Professional ${byLicense.professional || 0} · Personal ${byLicense.personal || 0} · CC-BY ${byLicense['cc-by'] || 0}`;
     if (current) current.textContent = state.running
-      ? `${state.paused ? 'PAUSED' : 'RUNNING'}: ${state.current || 'loading'}`
+      ? `${state.paused ? 'PAUSED' : state.connection === 'offline' ? 'WAITING FOR NETWORK' : 'RUNNING'}: ${state.current || 'loading'}`
       : `Idle · v${VERSION} · ${seenOnPage.size} seen`;
     if (progress) {
       const last = state.lastRun;
@@ -543,13 +726,29 @@
           ? `Last batch: ${last.inspected}/${last.limit || '?'} checked · ${last.accepted} accepted · ${last.failed} failed${last.stopped ? ' (stopped)' : ''}`
           : `Ready · ${Object.keys(history).length} saved history entries`;
     }
+    if (network) {
+      const hint = state.connection === 'offline'
+        ? 'Connection/proxy suspected unavailable; waiting for Fab GET recovery'
+        : state.connection === 'retrying' ? 'Transient GET failure: retrying'
+        : state.connection === 'checking' ? 'Checking Fab connection'
+        : state.connection === 'stopped' ? 'Stopped' : 'Online / no active network error';
+      network.textContent = `Network: ${hint}`;
+      network.style.color = ['offline','retrying','checking'].includes(state.connection) ? '#ffd27f' : '#a8e2b5';
+    }
+    if (retryDetails) {
+      const secs = state.nextCheckAt ? Math.max(0, Math.ceil((state.nextCheckAt - Date.now()) / 1000)) : null;
+      retryDetails.textContent = `GET retries ${state.getRetries} · Recovery checks ${state.recoveryChecks} · Recoveries ${state.recoveries}` +
+        (secs !== null ? ` · Next check ~${secs}s (or Check now)` : '') +
+        (state.lastNetworkIssue ? ` · Last: ${state.lastNetworkIssue}` : '');
+    }
+    if (retryNowButton) retryNowButton.disabled = !state.running || state.connection !== 'offline' || state.paused;
     const countValue = batchCount ? Number(batchCount.value) : NaN;
     const validCount = batchCount && batchCount.value.trim() !== '' &&
-      Number.isInteger(countValue) && countValue >= 100 && countValue <= 300;
+      Number.isInteger(countValue) && countValue >= MIN_BATCH && countValue <= MAX_BATCH;
     if (startButton) {
       startButton.disabled = state.running || !validCount;
       startButton.style.opacity = startButton.disabled ? '0.5' : '1';
-      startButton.title = !validCount ? 'Enter an integer from 100 to 300' : '';
+      startButton.title = !validCount ? `Enter an integer from ${MIN_BATCH} to ${MAX_BATCH}` : '';
     }
     if (batchCount) {
       batchCount.disabled = state.running;
@@ -558,12 +757,12 @@
     const errorText = panel.querySelector('[data-fab-limit-error]');
     if (errorText) errorText.textContent = validCount
       ? 'Processes up to this many assets; successful claims may be fewer.'
-      : 'Please enter a whole number between 100 and 300.';
+      : `Please enter a whole number between ${MIN_BATCH} and ${MAX_BATCH}.`;
   }
   function showPanel() {
     if (panel?.isConnected) { panel.hidden = false; refreshPanel(); return; }
     panel = document.createElement('div');
-    panel.id = 'fab-collector-v24-panel';
+    panel.id = 'fab-collector-v25-panel';
     panel.style.cssText = [
       'position:fixed','right:16px','bottom:16px','width:325px','max-width:calc(100vw - 32px)',
       'padding:13px','border-radius:12px','z-index:2147483646','background:#19202b',
@@ -581,19 +780,23 @@
     const totals = document.createElement('div'); totals.dataset.fabTiers = '';
     totals.style.cssText = 'margin-bottom:7px;color:#99e1b2';
     const progress = document.createElement('div'); progress.dataset.fabProgress = '';
-    progress.style.cssText = 'font-size:11px;color:#ccc;margin-bottom:10px';
+    progress.style.cssText = 'font-size:11px;color:#ccc;margin-bottom:8px';
+    const network = document.createElement('div'); network.dataset.fabNetwork = '';
+    network.style.cssText = 'font-size:11px;margin-bottom:4px';
+    const retryDetails = document.createElement('div'); retryDetails.dataset.fabRetries = '';
+    retryDetails.style.cssText = 'font-size:10px;color:#cbd5e1;margin-bottom:9px;overflow-wrap:anywhere';
     const settings = document.createElement('div');
     settings.style.cssText = 'display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:9px';
     const countLabel = document.createElement('label');
-    countLabel.textContent = 'Batch quantity (100–300) ';
+    countLabel.textContent = `Batch quantity (${MIN_BATCH}–${MAX_BATCH}) `;
     countLabel.style.cssText = 'display:flex;align-items:center;gap:6px';
     const batch = document.createElement('input');
     batch.dataset.fabLimit = '';
     batch.type = 'number';
-    batch.min = '100'; batch.max = '300'; batch.step = '1';
+    batch.min = String(MIN_BATCH); batch.max = String(MAX_BATCH); batch.step = '1';
     batch.value = '100';
     batch.setAttribute('inputmode', 'numeric');
-    batch.setAttribute('aria-label', 'Number of assets to process, 100 through 300');
+    batch.setAttribute('aria-label', `Number of assets to process, ${MIN_BATCH} through ${MAX_BATCH}`);
     batch.style.cssText = 'width:82px;box-sizing:border-box;background:#29384b;color:#fff;border:1px solid #77849a;border-radius:5px;padding:5px';
     batch.addEventListener('input', refreshPanel);
     batch.addEventListener('change', refreshPanel);
@@ -619,9 +822,9 @@
     }
     const batchButton = add('▶ Claim batch', () => {
       const limit = Number(batch.value);
-      if (batch.value.trim() === '' || !Number.isInteger(limit) || limit < 100 || limit > 300) {
+      if (batch.value.trim() === '' || !Number.isInteger(limit) || limit < MIN_BATCH || limit > MAX_BATCH) {
         refreshPanel();
-        warn('Batch quantity must be an integer from 100 to 300.');
+        warn(`Batch quantity must be an integer from ${MIN_BATCH} to ${MAX_BATCH}.`);
         return;
       }
       return start({
@@ -635,12 +838,15 @@
     add('Dry run ×1',() => start({limit:1,dryRun:true}));
     add('Claim ×1',() => start({limit:1}));
     add('Pause',() => {state.paused = true;refreshPanel();});
-    add('Resume',() => {state.paused = false;refreshPanel();});
-    add('Stop',() => {state.stop = true;state.paused = false;refreshPanel();});
+    add('Resume',() => {state.paused = false;forceCheck = true;refreshPanel();});
+    add('Stop',triggerStop);
+    const checkNowButton = add('Check now',retryNow);
+    checkNowButton.dataset.fabCheckNow = '';
+    add('Retry failed',retryFailedFromPage);
     add('Export JSON',exportHistory);
     add('Export CSV',exportCsv);
     add('Hide',() => {panel.hidden=true;});
-    panel.append(title,current,count,totals,progress,settings,limitError,buttons);
+    panel.append(title,current,count,totals,progress,network,retryDetails,settings,limitError,buttons);
     document.body.appendChild(panel);
     refreshPanel();
   }
@@ -648,10 +854,11 @@
   window.fabCollector = {
     version: VERSION, preview, start, status, report, specialReport,
     exportHistory, exportCsv, history: () => ({...history}), diagnostics: () => [...diagnostics.values()],
-    resetSession, clearSkipped, showPanel, hidePanel,
+    resetSession, clearSkipped, retryNow, retryFailedFromPage, showPanel, hidePanel,
     pause() { state.paused = true; log('Paused; current request may finish'); refreshPanel(); },
-    resume() { state.paused = false; log('Resumed'); refreshPanel(); },
-    stop() { state.stop = true; state.paused = false; log('Stop requested'); refreshPanel(); }
+    resume() { state.paused = false; forceCheck = true; log('Resumed'); refreshPanel(); },
+    stop() { triggerStop(); log('Stop requested'); },
+    dispose() { window.removeEventListener('online', onlineListener); panel?.remove(); }
   };
   log(`v${VERSION} loaded. Use the panel's Claim batch button or call start() from the Console.`);
   showPanel();
