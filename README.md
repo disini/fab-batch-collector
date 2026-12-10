@@ -1,8 +1,20 @@
-# Fab Batch Collector v2.8.0 — Desktop + Android
+# Fab Batch Collector v2.8.1 — Desktop + Android
 
 An **unofficial, experimental** desktop-console **and Tampermonkey userscript** tool for collecting eligible free Fab assets. The same **Claim batch** action can scan both ordinary `/listings/` results and `/bundles/` results.
 
 > **Experimental warning:** The unified Bundle checkout runner has passed only offline browser simulations, **not a real multi-Bundle checkout on Fab**. The Fab website, checkout state, purchase terms and internal endpoints may change. Test **one free Bundle** first. A free checkout is still an account/order action. The script never submits a nonzero or unverifiable price, and does not solve or bypass CAPTCHA or account verification.
+
+## v2.8.1 — Cursor fallback for infinite-scroll stalls (120 cards)
+
+**Problem fixed:** Fab sometimes stops appending results to the page DOM after 120 (or another finite number of) cards. The old scroll-only collector stopped even when thousands of catalogue records remained. v2.8.1 first scrolls the actual result grid, then **uses same-origin, read-only GET `/i/listings/search` cursor pagination** when new DOM cards stop appearing.
+
+- On `/category/3d-model?is_free=1`, the fallback retains the **3D model** and **free-only** filters with `listing_types=3d-model` and `is_free=1`, and uses the API's opaque `cursors.next`. It never decodes, invents, or skips cursor values. Query facets for supported search and channel pages are also retained.
+- The read-only cursor results are fed into the **same existing Listing / Bundle task queue**. License and zero-price verifications, write-ahead checkpoints, rate-limit responses, and CAPTCHA handling remain unchanged. Search results alone are **not** proof that an offer is free.
+- A checkpoint now stores the **filter scope, exact next cursor, and page count**, and discovered result IDs are saved before advancing the cursor. Resuming the saved batch will preserve previous accepted history and prevent replay of uncertain orders.
+- Unknown category path mappings deliberately disable the API fallback instead of scanning the wrong category. A checkpoint from another search scope is rejected when resuming. The panel shows whether it is using page scrolling or read-only cursor pagination.
+- 84 offline tests passed, including a reproduction with 120 previously processed resources and a 121st item on cursor page six. **Not verified against live Fab pagination or authenticated sessions**; the endpoint is undocumented and may change.
+
+**To resume a v2.8.0 stalled batch:** stay on the same Fab category URL, load v2.8.1, and click **Resume saved batch**. Do **not** discard the previous checkpoint just because it says `120/1000`. If your run already has no saved checkpoint, start a new batch; accepted history is retained and excluded from resubmission. Check `fabCollector.status().catalogPages`, `fabCollector.status().catalogMode`, and `fabCollector.savedBatch()?.discovery` for pagination diagnostics.
 
 ## v2.8.0 — Android Firefox / Tampermonkey + Windows desktop
 
@@ -13,9 +25,9 @@ An **unofficial, experimental** desktop-console **and Tampermonkey userscript** 
 | `fab-batch-collector.js` | Complete desktop Chrome/Chromium console build; paste once after loading the Fab result page. |
 | `fab-batch-collector.user.js` | **Self-contained Tampermonkey userscript**, usable in **Firefox for Android** and also desktop Firefox/Chrome with Tampermonkey. Does not use any CDN or remote `@require` script. |
 | `README.md` | English reference and setup instructions. |
-| `ANDROID_SETUP_ZH.md` | Chinese tablet installation and troubleshooting guide. |
+| `ANDROID_SETUP_EN.md` | English Android tablet installation and troubleshooting guide. |
 | `CHANGELOG.md` | Version history. |
-| `tests/run-tests.js` | Offline simulation suite (76 checks). |
+| `tests/run-tests.js` | Offline simulation suite (84 checks). |
 
 ### Install on Android tablet (Firefox + Tampermonkey)
 
@@ -37,7 +49,7 @@ Keep using `fab-batch-collector.js` in Chrome/Chromium DevTools Console exactly 
 
 ### Transfer claim history between computer and tablet
 
-1. On the first device, open the panel and select **Export JSON**; save the exported `fab-collector-v2.8.0-history.json`.
+1. On the first device, open the panel and select **Export JSON**; save the exported `fab-collector-v2.8.1-history.json`.
 2. Transfer that JSON file to the other device by your preferred safe file transfer method.
 3. On the second device, select **Import history JSON** and choose the file.
 4. The importer validates resource IDs, imports **only missing IDs** and **never overwrites existing entries**, in particular never clears `checkout_pending`, `checkout_uncertain`, or other anti-replay records. It does not import cookies, credentials, checkpoints or a running job; nor does it verify prior Library ownership. Review the import log/summary.
