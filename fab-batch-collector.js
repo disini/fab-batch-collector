@@ -1,5 +1,5 @@
 /**
- * Fab Batch Collector v2.8.0 — Desktop + Android (unofficial, experimental)
+ * Fab Batch Collector v2.8.1 — Desktop + Android (unofficial, experimental)
  * https://github.com/disini/fab-batch-collector
  * Adapted from Bathur's Fab Batch Add Enhanced:
  * https://gist.github.com/Bathur/4cc1ab17a2b09e706485eb95307ac73f
@@ -9,7 +9,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '2.8.0';
+  const VERSION = '2.8.1';
   const PREFIX = '[FabCollector]';
   const HISTORY_KEY = 'fab-batch-collector-v2.1-history';
   const V2_KEY = 'fab-batch-collector-v2';
@@ -56,6 +56,7 @@
     cartStatus: 'not-checked', lastCartCheck: null,
     bundleRunner: 'idle', bundlesCheckoutPending: 0,
     captchaWaiting: false, captchaPhase: null, captchaStartedAt: null, captchaResolutions: 0,
+    catalogPages: 0, catalogMode: 'dom', catalogLastPage: 0, catalogError: null,
   };
   const processedThisSession = new Set();
   const seenOnPage = new Map();
@@ -67,9 +68,14 @@
   const MIN_BATCH = 1;
   const MAX_BATCH = 99999;
   const MAX_BUNDLES_IN_CART = 40; // Keep the Fab cart small; check out before collecting more.
-  const MAX_DISCOVERY_STALLS = 9; // Repeated lazy-load checks; do not mistake a slow server for completion.
+  const MAX_DISCOVERY_STALLS = 9;
+  const API_DISCOVERY_AFTER_STALLS = 2;
+  const API_DISCOVERY_PAGE_SIZE = 24; // Fab's currently observed upper bound per search page.
+  const API_DISCOVERY_PAGES_PER_BURST = 8;
+  const API_DISCOVERY_MAX_PAGES = 3000; // Read-only pagination guard. // Repeated lazy-load checks; do not mistake a slow server for completion.
   const bundleCartedInSession = new Map();
   let checkpoint = null;
+  let catalogDiscovery = null; // Read-only search pagination, checkpointed per filter scope.
   const journal = [];
   let runner = null; // one reusable popup (or visible same-origin iframe fallback)
   let runnerWatchTimer = null;
@@ -106,7 +112,7 @@
   // Checkpoints contain public listing IDs, progress and selected settings, never
   // credentials, CSRF values, CAPTCHA responses, session cookies or tokens.
   function validCheckpoint(raw) {
-    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7','2.7.8','2.7.9',VERSION].includes(raw.version) && raw.options &&
+    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7','2.7.8','2.7.9','2.8.0',VERSION].includes(raw.version) && raw.options &&
       Number.isInteger(raw.options.limit) && raw.options.limit >= MIN_BATCH &&
       raw.options.limit <= MAX_BATCH && Array.isArray(raw.queue) &&
       Array.isArray(raw.completed) && raw.stats &&
@@ -168,7 +174,10 @@
   function savedBatch() {
     return checkpoint ? {updatedAt:checkpoint.updatedAt, mobile:checkpoint.mobile || null, current:checkpoint.current || null,
       completed:checkpoint.completed.length, queued:checkpoint.queue.length,
-      options:{...checkpoint.options}, stats:{...checkpoint.stats}} : null;
+      options:{...checkpoint.options}, stats:{...checkpoint.stats},
+      discovery:checkpoint.discovery ? {pages:checkpoint.discovery.pages||0,
+        cursorAvailable:!!checkpoint.discovery.cursor, exhausted:!!checkpoint.discovery.exhausted,
+        scope:checkpoint.discovery.scope||''} : null} : null;
   }
   function eventLog() {return journal.map(x=>({...x}));}
   function downloadDiagnostics() {
@@ -178,7 +187,7 @@
         .map(([id,h])=>({id,...h}))};
     const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
     const link=document.createElement('a');link.href=url;
-    link.download='fab-collector-v2.8.0-diagnostics.json';link.click();
+    link.download='fab-collector-v2.8.1-diagnostics.json';link.click();
     setTimeout(()=>URL.revokeObjectURL(url),1500);
   }
 
@@ -1777,6 +1786,154 @@
     return {confirmed, incomplete, pendingBefore:pending.length};
   }
 
+  // The Fab search interface can stop appending cards to the DOM while the
+  // search catalogue still has more cursor pages. Use the site's read-only
+  // same-origin search endpoint as a DISCOVERY fallback; normal price/license
+  // checks and guarded claim/checkout logic remain unchanged.
+  function catalogSearchParams() {
+    const path=location.pathname.replace(/\/+$/, '') || '/';
+    const src=new URLSearchParams(location.search);
+    const params=new URLSearchParams();
+    const allowed=new Set(['q','is_free','sort_by','categories','listing_types',
+      'channels','sellers','seller','tags','asset_formats','licenses',
+      'is_ai_generated','is_ai_forbidden','is_discounted','max_avg_rating',
+      'min_avg_rating','published_since','min_price','max_price']);
+    for(const [k,v] of src) if(allowed.has(k) && v) params.append(k,v);
+    // /category/3d-model is a product TYPE, not a specific taxonomy leaf.
+    // Using categories=3d-model would silently give the wrong catalogue.
+    const category=path.match(/^\/category\/([^/]+)(?:\/(.+))?$/i);
+    const channel=path.match(/^\/channels\/([^/]+)$/i);
+    const searchCategory=path.match(/^\/search\/categories\/(.+)$/i);
+    const searchChannel=path.match(/^\/search\/channels\/([^/]+)$/i);
+    if(category) {
+      if(category[1]!=='3d-model') return null; // Do not broaden unknown categories.
+      params.set('listing_types','3d-model');
+      if(category[2]) params.set('categories',category[2].replace(/\//g,'--'));
+    } else if(channel || searchChannel) {
+      params.set('channels',decodeURIComponent((channel||searchChannel)[1]));
+    } else if(searchCategory) {
+      params.set('categories',decodeURIComponent(searchCategory[1].replace(/\//g,'--')));
+    } else if(!['/search','/'].includes(path)) return null;
+    // Even if the user opens an unfiltered search page, API discovery may only
+    // pass FREE candidates to the existing offer verifier.
+    params.set('is_free','1');
+    params.set('count',String(API_DISCOVERY_PAGE_SIZE));
+    return params;
+  }
+  function prepareCatalogDiscovery() {
+    const params=catalogSearchParams();
+    if(!params) return null;
+    params.delete('cursor');
+    const scope=params.toString();
+    if(checkpoint?.discovery?.scope && checkpoint.discovery.scope!==scope)
+      throw Error('The saved catalogue cursor belongs to a different search/category. Return to the original page or discard the checkpoint before starting a different scope.');
+    const saved=checkpoint?.discovery;
+    catalogDiscovery=saved && saved.scope===scope
+      ? {...saved,active:!!saved.active,interrupted:false}
+      : {scope,cursor:null,pages:0,active:false,exhausted:false};
+    if(checkpoint) {checkpoint.discovery={...catalogDiscovery};saveCheckpoint();}
+    state.catalogPages=catalogDiscovery.pages||0;
+    state.catalogMode=catalogDiscovery.active?'api-cursor':'dom';
+    state.catalogError=null;
+    return catalogDiscovery;
+  }
+  function addSearchResult(entry) {
+    if(!entry || typeof entry!=='object') return false;
+    const id=entry.uid || entry.id || entry.productId || entry.listingId;
+    if(typeof id!=='string' || !UUID.test(id)) return false;
+    const kind=/bundle/i.test(String(entry.listingType||entry.type||''))?'bundle':'listing';
+    const name=String(entry.title||entry.name||id).trim().slice(0,120);
+    const target=kind==='bundle' ? seenBundles : seenOnPage;
+    if(target.has(id)) return false;
+    target.set(id,{id,name,kind,url:`/${kind==='bundle'?'bundles':'listings'}/${id}`});
+    return true;
+  }
+  async function readCatalogCursorPages() {
+    if(!catalogDiscovery || catalogDiscovery.exhausted) return {newCount:0,exhausted:true};
+    if(catalogDiscovery.interrupted) return {newCount:0,exhausted:false,unavailable:true};
+    catalogDiscovery.active=true;state.catalogMode='api-cursor';
+    let newCount=0, pagesRead=0;
+    while(!state.stop && !catalogDiscovery.exhausted && pagesRead<API_DISCOVERY_PAGES_PER_BURST) {
+      await waitIfPaused();
+      if(catalogDiscovery.pages>=API_DISCOVERY_MAX_PAGES) {
+        catalogDiscovery.exhausted=true;
+        state.catalogError='Read-only catalogue page limit reached';
+        break;
+      }
+      const q=new URLSearchParams(catalogDiscovery.scope);
+      if(catalogDiscovery.cursor) q.set('cursor',catalogDiscovery.cursor);
+      let payload;
+      try {
+        const response=await request('/i/listings/search?'+q.toString());
+        payload=await response.json();
+      } catch(e) {
+        if(state.stop || e instanceof StoppedError) throw e;
+        // Unsupported filter/search API: keep existing history, stop trying this
+        // discovery method, and report the limitation rather than broadening it.
+        catalogDiscovery.interrupted=true;
+        state.catalogError='Search pagination GET failed: '+String(e?.message||e);
+        warn(state.catalogError);
+        trace('warning','catalog-get-failed',null,state.catalogError);
+        break;
+      }
+      if(!payload || !Array.isArray(payload.results)) {
+        catalogDiscovery.interrupted=true;
+        state.catalogError='Search API shape changed: results[] missing';
+        warn(state.catalogError);
+        break;
+      }
+      // Only explicitly typed entries count as found; check all free offers later.
+      for(const entry of payload.results) if(addSearchResult(entry)) newCount++;
+      // Save discovered IDs into checkpoint BEFORE advancing the saved cursor.
+      // A crash between these writes re-reads (and deduplicates) the page.
+      if(checkpoint) checkpointQueue();
+      const next=payload.cursors?.next;
+      if(payload.results.length===0 && !next && catalogDiscovery.pages>0 &&
+         (catalogDiscovery.emptyRetries||0)<3) {
+        catalogDiscovery.emptyRetries=(catalogDiscovery.emptyRetries||0)+1;
+        warn(`Fab returned empty catalogue page while more pages may exist; rechecking ${catalogDiscovery.emptyRetries}/3.`);
+        if(checkpoint) {checkpoint.discovery={...catalogDiscovery};saveCheckpoint();}
+        await responsiveWait(1100 * catalogDiscovery.emptyRetries);
+        continue; // Repeat the SAME cursor; never advance after an empty read.
+      }
+      if(payload.results.length===0 && !next && catalogDiscovery.pages>0 && catalogDiscovery.cursor) {
+        // A temporarily empty page can be Fab throttling, not true EOF.
+        // Keep the cursor unchanged so Resume saved batch can try it later.
+        catalogDiscovery.interrupted=true;
+        state.catalogError='Search returned an empty page without a cursor; paused before this page so it can be retried later';
+        warn(state.catalogError);
+        if(checkpoint) {checkpoint.discovery={...catalogDiscovery};saveCheckpoint();}
+        break;
+      }
+      catalogDiscovery.emptyRetries=0;
+      if(typeof next==='string' && next && next!==catalogDiscovery.cursor) {
+        catalogDiscovery.cursor=next;
+      } else {
+        catalogDiscovery.cursor=null;
+        catalogDiscovery.exhausted=true;
+      }
+      catalogDiscovery.pages++;
+      pagesRead++;
+      state.catalogPages=catalogDiscovery.pages;
+      state.catalogLastPage=payload.results.length;
+      if(checkpoint) {checkpoint.discovery={...catalogDiscovery};saveCheckpoint();}
+      // Light pacing; do not hammer the catalogue endpoint in a tight loop.
+      if(newCount>0 || catalogDiscovery.exhausted) break;
+      await responsiveWait(350);
+    }
+    if(newCount) {
+      log(`Fab cursor pagination: discovered ${newCount} further card(s), `+
+        `page ${catalogDiscovery.pages}; ${seenOnPage.size} listings and ${seenBundles.size} Bundles known.`);
+      trace('info','catalog-page',null,`new=${newCount}, pages=${catalogDiscovery.pages}`);
+    } else if(catalogDiscovery.exhausted) {
+      log('Fab cursor pagination exhausted or unavailable.',state.catalogError||'No further pages.');
+    } else {
+      log(`Fab cursor pagination: ${pagesRead} page(s) contained only known cards; continuing with the next cursor.`);
+    }
+    return {newCount,exhausted:catalogDiscovery.exhausted,
+      unavailable:!!catalogDiscovery.interrupted,pagesRead};
+  }
+
   function scrollers() {
     const list = [document.scrollingElement];
     for (const e of document.querySelectorAll('main, section, div')) {
@@ -2032,6 +2189,9 @@
     if (resumeCheckpoint && !restored) throw Error('No resumable v2.7.4+ checkpoint found.');
     if (!dryRun && !resumeCheckpoint && loadCheckpoint())
       throw Error('An unfinished saved batch exists. Click Resume saved batch, or Discard saved checkpoint to start a new batch.');
+    if(autoScroll && restored?.discovery?.scope &&
+       restored.discovery.scope !== catalogSearchParams()?.toString())
+      throw Error('This checkpoint was created in another search scope. Return to the original search URL to resume it.');
     cancelRunnerWatch();
     // Previous completed batches must not suppress a fresh ownership recheck.
     // The durable history + checkpoint still prevent duplicate checkout POSTs.
@@ -2045,6 +2205,7 @@
     refreshPanel();
     const defaults = { inspected:0, accepted:0, already:0, skipped:0, failed:0,
       uncertain:0, dryRuns:0, verified:0, carted:0, bundleReview:0 };
+    if(autoScroll) prepareCatalogDiscovery();
     const stats = restored ? {...defaults,...restored.stats} : defaults;
     const runSeen = new Set(restored?.completed || []);
     // Previous builds wrote pre-submit review failures into checkpoint.completed
@@ -2135,8 +2296,19 @@
           result:eligibility(item,{retryOnlyFailed,retrySkipped,retryFailed},runSeen)}));
         const todo=decisions.filter(x=>x.result.eligible).map(x=>x.item);
         if (!todo.length) {
+          // DOM-only lazy loading stalls on Fab (e.g. at exactly 120 cards).
+          // Once the scroll sentinel stops responding, continue discovery using
+          // the read-only cursor API, not endless synthetic scrolling.
+          if (autoScroll && catalogDiscovery &&
+              (catalogDiscovery.active || stalls >= API_DISCOVERY_AFTER_STALLS) &&
+              !catalogDiscovery.exhausted) {
+            const page=await readCatalogCursorPages();
+            if(page.newCount) {stalls=0;refreshPanel();continue;}
+            if(page.unavailable) {finishReason='load-stalled';break;}
+            if(!page.exhausted) {refreshPanel();continue;}
+          }
           // Make a zero-work run diagnosable instead of silently claiming success.
-          if (!autoScroll || stalls >= MAX_DISCOVERY_STALLS) {
+          if (!autoScroll || stalls >= MAX_DISCOVERY_STALLS || catalogDiscovery?.exhausted) {
             finishReason = autoScroll ? 'load-stalled' : 'page-exhausted';
             const excluded=decisions.filter(x=>!x.result.eligible);
             if (excluded.length) {
@@ -2145,7 +2317,7 @@
               console.table(excluded.slice(0,20).map(x=>({name:x.item.name,kind:x.item.kind,
                 history:x.result.previous,reason:x.result.reason})));
               warn(`No NEW eligible resources after scanning ${excluded.length} known items. `+
-                `${autoScroll ? `Fab did not load additional cards after ${stalls} attempts` : 'Auto-scroll is disabled'}. `+
+                `${autoScroll ? (catalogDiscovery?.exhausted ? `Fab search pagination exhausted/unavailable after ${catalogDiscovery.pages||0} page(s)` : `Fab did not load additional cards after ${stalls} attempts`) : 'Auto-scroll is disabled'}. `+
                 `Stopped at ${stats.inspected}/${limit}; not a completed ${limit}-item batch. `+
                 'The earlier accepted claims remain recorded; the incomplete queue is resumable.');
               trace('warning','batch-discovery-stalled',null,
@@ -2338,7 +2510,7 @@
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)],
       { type: 'application/json' }));
     const a = document.createElement('a');
-    a.href = url; a.download = 'fab-collector-v2.8.0-history.json'; a.click();
+    a.href = url; a.download = 'fab-collector-v2.8.1-history.json'; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
   function validateImportedHistory(payload) {
@@ -2451,6 +2623,7 @@
     const progress = panel.querySelector('[data-fab-progress]');
     const network = panel.querySelector('[data-fab-network]');
     const retryDetails = panel.querySelector('[data-fab-retries]');
+    const catalogDetails = panel.querySelector('[data-fab-catalog]');
     const bundleNotice = panel.querySelector('[data-fab-bundles]');
     const retryNowButton = panel.querySelector('[data-fab-check-now]');
     const cartNotice = panel.querySelector('[data-fab-cart-status]');
@@ -2500,6 +2673,7 @@
         (secs !== null ? ` · Next check ~${secs}s (or Check now)` : '') +
         (state.lastNetworkIssue ? ` · Last: ${state.lastNetworkIssue}` : '');
     }
+    if (catalogDetails) catalogDetails.textContent = `Discovery: ${state.catalogMode==='api-cursor'?'read-only cursor API':'page auto-scroll'} · ${state.catalogPages} API pages` + (state.catalogError ? ` · ${state.catalogError}` : '');
     if (retryNowButton) retryNowButton.disabled = !state.running || state.connection !== 'offline' || state.paused;
     const countValue = batchCount ? Number(batchCount.value) : NaN;
     const validCount = batchCount && batchCount.value.trim() !== '' &&
@@ -2545,6 +2719,8 @@
     network.style.cssText = 'font-size:11px;margin-bottom:4px';
     const retryDetails = document.createElement('div'); retryDetails.dataset.fabRetries = '';
     retryDetails.style.cssText = 'font-size:10px;color:#cbd5e1;margin-bottom:9px;overflow-wrap:anywhere';
+    const catalogDetails = document.createElement('div'); catalogDetails.dataset.fabCatalog = '';
+    catalogDetails.style.cssText = 'font-size:10px;color:#b9d5fb;margin-bottom:6px;overflow-wrap:anywhere';
     const bundleNotice = document.createElement('div'); bundleNotice.dataset.fabBundles = '';
     bundleNotice.style.cssText = 'font-size:11px;color:#ffd27f;margin-bottom:7px;overflow-wrap:anywhere';
     const cartNotice = document.createElement('div'); cartNotice.dataset.fabCartStatus = '';
@@ -2644,7 +2820,7 @@
     add('Export diagnostics',downloadDiagnostics);
     add('Export CSV',exportCsv);
     add('Hide',() => {panel.hidden=true;});
-    panel.append(title,current,count,totals,progress,network,retryDetails,bundleNotice,cartNotice,captchaNotice,savedNotice,settings,limitError,buttons);
+    panel.append(title,current,count,totals,progress,network,retryDetails,catalogDetails,bundleNotice,cartNotice,captchaNotice,savedNotice,settings,limitError,buttons);
     document.body.appendChild(panel);
     if(MOBILE) {
       if(!mobileQuickToggle) {
