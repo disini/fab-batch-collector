@@ -1,8 +1,21 @@
-# Fab Batch Collector v2.7.8
+# Fab Batch Collector v2.7.9
 
 An **unofficial, experimental** browser-console tool for collecting eligible free Fab assets. The same **Claim batch** action can scan both ordinary `/listings/` results and `/bundles/` results.
 
 > **Experimental warning:** The unified Bundle checkout runner has passed only offline browser simulations, **not a real multi-Bundle checkout on Fab**. The Fab website, checkout state, purchase terms and internal endpoints may change. Test **one free Bundle** first. A free checkout is still an account/order action. The script never submits a nonzero or unverifiable price, and does not solve or bypass CAPTCHA or account verification.
+
+## v2.7.9 — Keep searching beyond the first loaded results; show an end-of-run popup
+
+**Observed problem:** With **Auto-scroll** enabled and a requested batch size of **999**, the previous script collected **384** results and then displayed `Finished` because five brief scroll checks produced no new cards. This was a **lazy-loading stall**, not proof that Fab had no more free items. The 384 previously accepted Listing submissions remain in durable history and must not be replayed.
+
+- **Stronger automatic discovery:** Move steadily through the actual search-results scroller, briefly scroll away from and back to the bottom to re-trigger intersection-based lazy loaders, and wait progressively longer for delayed batches of cards. If an unambiguous official **Load more** / **Show more results** control is visible, click it. No fabricated pagination URLs or undocumented search requests are used.
+- **Never silently claim the entire catalog was exhausted:** After nine unsuccessful end-of-results attempts, report **`load-stalled` (INCOMPLETE)** rather than pretending the 999-item target was met. Actual Fab search rendering is outside the script's control; some server-side limits or loading failures may still prevent further discovery.
+- **Preserve unfinished progress:** Keep the saved checkpoint, completed IDs, settings and history when scrolling stalls or Auto-scroll is off before the requested limit. Clicking **Resume saved batch** resumes the scan without submitting already accepted Listing POSTs again or replaying uncertain Bundle checkouts. The old v2.7.4 checkpoint key is unchanged, including upgrades from **v2.7.8**.
+- **Visible finish notification:** Every batch end now displays a dismissible in-page dialog that distinguishes **target reached**, **loading stalled**, **no further visible results**, and **stopped for a safety/manual reason**. It shows checked/target counts, accepted Listing requests, verified Bundles, and errors, and updates the browser tab title for extra visibility. It is an end-of-run **notification**, not a confirmation before each claim.
+- **Cleaner logs:** When hundreds of previously accepted items are excluded, log a short sample plus the reason and totals instead of dumping an enormous console table and misleadingly saying no checkout was attempted in the whole run.
+- **Tests:** 68 isolated offline simulations (original 61 plus 7 new checks for late-loaded results, explicit Load more, incomplete checkpoints, non-replay, popup, and migration). This is not proof that Fab's live 21k+ search catalog will always continue past a server-side rendering cap.
+
+**After updating:** Refresh the Fab category page, run the v2.7.9 script, keep **Auto-scroll** checked, and use **Claim batch**. If the dialog says **INCOMPLETE / load-stalled** before the requested limit, inspect the result page and click **Resume saved batch** to retry loading later. Do not discard the checkpoint merely to force another POST. If v2.7.8 already completed a run and cleared its checkpoint, the existing accepted Listing history is still kept; starting a new batch skips those IDs. No change is made to Fab's account or security verification requirements.
 
 ## v2.7.8 — Automatically close a verified Bundle runner popup
 
@@ -149,7 +162,7 @@ fabCollector.start({ limit: 2, onlyBundles: true, includeBundles: true, autoScro
 1. Finish or stop the old collector. **Refresh the Fab search page** to remove the previous script instance.
 2. Open Chrome DevTools (`F12` → `Console`).
 3. Copy **all** of `fab-batch-collector.js` from this repository, paste it into Console and press Enter.
-4. The **Fab Batch Collector v2.7.8** panel appears. Nothing is claimed just by loading it.
+4. The **Fab Batch Collector v2.7.9** panel appears. Nothing is claimed just by loading it.
 
 ## Batch operation
 
