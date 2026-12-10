@@ -1,5 +1,5 @@
 /**
- * Fab Batch Collector v2.7.9 — unofficial, experimental
+ * Fab Batch Collector v2.8.0 — Desktop + Android (unofficial, experimental)
  * https://github.com/disini/fab-batch-collector
  * Adapted from Bathur's Fab Batch Add Enhanced:
  * https://gist.github.com/Bathur/4cc1ab17a2b09e706485eb95307ac73f
@@ -9,13 +9,18 @@
  */
 (() => {
   'use strict';
-  const VERSION = '2.7.9';
+  const VERSION = '2.8.0';
   const PREFIX = '[FabCollector]';
   const HISTORY_KEY = 'fab-batch-collector-v2.1-history';
   const V2_KEY = 'fab-batch-collector-v2';
   const CHECKPOINT_KEY = 'fab-batch-collector-v2.7.4-checkpoint'; // Retained for v2.7.4 upgrade compatibility.
   const EVENTS_KEY = 'fab-batch-collector-v2.7.4-events'; // Retain existing diagnostics.
   const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+  // The Android userscript cannot rely on desktop-style popup windows. On a
+  // tablet, each Bundle uses a persisted same-tab handoff instead.
+  const MOBILE = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
+  const HISTORY_IMPORT_MAX_BYTES = 20 * 1024 * 1024;
+  const MOBILE_WORKER_PATTERN = /^\/bundles\/([a-f\d-]{36})(?:\/|$)/i;
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const log = (...args) => console.log(PREFIX, ...args);
   const warn = (...args) => console.warn(PREFIX, ...args);
@@ -70,6 +75,8 @@
   let runnerWatchTimer = null;
   let forceCheck = false;
   let panel;
+  let mobileHandoff = false;
+  let mobileQuickToggle = null;
   const onlineListener = () => {
     forceCheck = true;
     if (state.connection === 'offline') log('Browser online signal received; verifying Fab with a GET.');
@@ -99,7 +106,7 @@
   // Checkpoints contain public listing IDs, progress and selected settings, never
   // credentials, CSRF values, CAPTCHA responses, session cookies or tokens.
   function validCheckpoint(raw) {
-    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7','2.7.8',VERSION].includes(raw.version) && raw.options &&
+    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7','2.7.8','2.7.9',VERSION].includes(raw.version) && raw.options &&
       Number.isInteger(raw.options.limit) && raw.options.limit >= MIN_BATCH &&
       raw.options.limit <= MAX_BATCH && Array.isArray(raw.queue) &&
       Array.isArray(raw.completed) && raw.stats &&
@@ -159,7 +166,7 @@
     try {localStorage.removeItem(CHECKPOINT_KEY);} catch {}
   }
   function savedBatch() {
-    return checkpoint ? {updatedAt:checkpoint.updatedAt, current:checkpoint.current || null,
+    return checkpoint ? {updatedAt:checkpoint.updatedAt, mobile:checkpoint.mobile || null, current:checkpoint.current || null,
       completed:checkpoint.completed.length, queued:checkpoint.queue.length,
       options:{...checkpoint.options}, stats:{...checkpoint.stats}} : null;
   }
@@ -171,7 +178,7 @@
         .map(([id,h])=>({id,...h}))};
     const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
     const link=document.createElement('a');link.href=url;
-    link.download='fab-collector-v2.7.9-diagnostics.json';link.click();
+    link.download='fab-collector-v2.8.0-diagnostics.json';link.click();
     setTimeout(()=>URL.revokeObjectURL(url),1500);
   }
 
@@ -408,7 +415,7 @@
   }
   function status() {
     collect();
-    return { ...state, pageVisible: collect().length, discoveredThisSession: seenOnPage.size,
+    return { ...state, mode:MOBILE?'android-same-tab':'desktop-popup', pageVisible: collect().length, discoveredThisSession: seenOnPage.size,
       processedThisSession: processedThisSession.size,
       bundlesVisible: collectBundles().length, bundlesObserved: seenBundles.size,
       savedHistory: Object.keys(history).length, savedBatch:savedBatch(),
@@ -968,6 +975,11 @@
   // synchronously by the panel's Claim batch click. If popups are blocked, use a
   // visible same-origin iframe. No hand-written checkout API or CAPTCHA bypass.
   function prepareBundleRunner() {
+    if (MOBILE) {
+      if (!runner) runner={kind:'same-tab'};
+      state.bundleRunner='same-tab';
+      return runner;
+    }
     if (runner?.kind === 'window' && runner.win.closed) {runner=null;state.bundleRunner='idle';}
     if (runner) return runner;
     let popup = null;
@@ -999,6 +1011,7 @@
   }
   function runnerDocument() {
     if (!runner) return null;
+    if (runner.kind === 'same-tab') return document;
     try {
       if (runner.kind === 'window') {
         if (runner.win.closed) return null;
@@ -1009,6 +1022,7 @@
   }
   function runnerPathname() {
     try {
+      if (runner?.kind === 'same-tab') return location.pathname;
       if (runner?.kind === 'window') return runner.win.location.pathname;
       return runner?.frame.contentWindow?.location.pathname || '';
     } catch { return ''; }
@@ -1061,6 +1075,7 @@
   function finishRunner(force=false) {
     if (!runner) return;
     cancelRunnerWatch();
+    if (runner.kind === 'same-tab') {runner=null;state.bundleRunner='idle';return true;}
     if (!force && (state.lastRun?.uncertain > 0 || state.lastRun?.bundleReview > 0 || state.stop)) {
       warn('Keeping the Bundle runner open for manual review of this batch.');
       return;
@@ -1087,6 +1102,14 @@
   }
   async function navigateBundleRunner(item) {
     if (!runner) prepareBundleRunner();
+    if (runner.kind === 'same-tab') {
+      const shown=MOBILE_WORKER_PATTERN.exec(location.pathname)?.[1];
+      if (shown?.toLowerCase()!==item.id.toLowerCase())
+        throw new BundleReviewError('Same-tab Bundle worker must be on its own Bundle detail page.');
+      // React may hydrate after userscript document-idle; the normal license
+      // and Buy-now waits below handle the remaining page readiness.
+      return document;
+    }
     const url = new URL(`/bundles/${item.id}`, location.origin).href;
     if (runner.kind === 'window' && runner.win.closed)
       throw new BundleReviewError('Bundle runner window was closed; restart via Claim batch.');
@@ -1828,7 +1851,8 @@
       'load-stalled':'More assets could not be loaded; batch INCOMPLETE, checkpoint saved',
       'page-exhausted':'No more eligible assets are visible; batch INCOMPLETE',
       'stopped':'Task stopped (manual stop or safety check)',
-      'ended':'Batch ended'
+      'ended':'Batch ended',
+      'history-import':'History file imported (new records added; existing records preserved)'
     })[reason] || 'Batch ended';
   }
   function showFinishNotice(result) {
@@ -1845,10 +1869,12 @@
       dialog.style.cssText='background:#182231;color:#fff;max-width:440px;width:100%;border:1px solid #5b7090;border-radius:12px;padding:22px;box-shadow:0 10px 35px #000c;font:14px/1.55 system-ui,sans-serif';
       const heading=document.createElement('div');
       heading.style.cssText='font-weight:700;font-size:19px;margin-bottom:12px';
-      heading.textContent=result.completedTarget ? '✔ Fab Collector — Batch limit reached' : '⚠ Fab Collector — Batch stopped';
+      heading.textContent=result.finishReason==='history-import' ? '✔ Fab Collector — History imported' :
+        result.completedTarget ? '✔ Fab Collector — Batch limit reached' : '⚠ Fab Collector — Batch stopped';
       const info=document.createElement('div');
       info.style.cssText='white-space:pre-line;overflow-wrap:anywhere';
-      info.textContent=[
+      info.textContent=result.finishReason==='history-import' ?
+        `Imported: ${result.inspected} new items. Retained: ${result.already} existing items. Invalid: ${result.skipped} ignored. No purchases submitted.` : [
         finishReasonText(result.finishReason),
         `Checked: ${result.inspected} / ${result.limit}`,
         `Listing accepted: ${result.accepted}; Bundle verified: ${result.verified}`,
@@ -1866,11 +1892,126 @@
       actions.appendChild(dismiss);
       dialog.append(heading,info,actions);layer.appendChild(dialog);
       document.body.appendChild(layer);
-      if ('title' in document) document.title=`${result.completedTarget?'✔':'⚠'} Fab Collector — ${result.inspected}/${result.limit} — `+document.title.replace(/^[✔⚠] Fab Collector — \d+\/\d+ — /,'');
+      if (result.finishReason!=='history-import' && 'title' in document) document.title=`${result.completedTarget?'✔':'⚠'} Fab Collector — ${result.inspected}/${result.limit} — `+document.title.replace(/^[✔⚠] Fab Collector — \d+\/\d+ — /,'');
     } catch(e) {warn('Could not display finish popup:',e?.message||e);}
   }
   async function waitIfPaused() {
     while (state.paused && !state.stop) await sleep(200);
+  }
+  function mobileHandoffToBundle(item, stats) {
+    if (!MOBILE || !checkpoint) throw Error('Mobile handoff requires an active checkpoint');
+    const currentUrl=new URL(location.href);
+    if (MOBILE_WORKER_PATTERN.test(currentUrl.pathname)) throw Error('Start the batch on a search/results page.');
+    checkpoint.mobile={mode:'worker',item:{id:item.id,kind:'bundle',name:item.name},
+      returnUrl:currentUrl.href,startedAt:new Date().toISOString()};
+    checkpointStep(item,'mobile-navigation');
+    checkpoint.stats={...stats};
+    saveCheckpoint();
+    if(state.stop) throw Error('Cannot save mobile handoff; automatic checkout stopped.');
+    trace('info','mobile-handoff',item,'Navigating same tab to Bundle; checkpoint saved');
+    log('Android same-tab runner: saving batch and opening Bundle:',item.name);
+    location.assign(new URL(`/bundles/${item.id}`,location.origin).href);
+  }
+  function showMobileWorkerMessage(text,error=false) {
+    let node=document.getElementById('fab-collector-mobile-worker-notice');
+    if(!node) {
+      node=document.createElement('div');node.id='fab-collector-mobile-worker-notice';
+      node.style.cssText='position:fixed;left:8px;right:8px;bottom:10px;z-index:2147483645;background:#172536;color:#fff;padding:12px;border:1px solid #5997c0;border-radius:10px;font:14px/1.5 system-ui,sans-serif;box-shadow:0 6px 20px #0009';
+      document.body.appendChild(node);
+    }
+    node.style.borderColor=error?'#ef7777':'#5997c0';
+    node.textContent=text;
+    if(error && checkpoint?.mobile?.returnUrl) {
+      const button=document.createElement('button');
+      button.type='button';button.textContent='Return to search (keep checkpoint)';
+      button.style.cssText='display:block;margin-top:8px;padding:10px;border:1px solid #fff;border-radius:6px;background:#325273;color:white;font:inherit';
+      button.onclick=()=>{
+        try {
+          const url=new URL(checkpoint.mobile.returnUrl);
+          if(url.origin===location.origin) location.assign(url.href);
+        } catch(e) {warn('Unable to return to search:',e.message);}
+      };
+      node.appendChild(button);
+    }
+  }
+  async function mobileWorker() {
+    if (!MOBILE || !checkpoint?.mobile || checkpoint.mobile.mode!=='worker') return;
+    const job=checkpoint.mobile;
+    const item=job.item;
+    if(!item || item.kind!=='bundle' || !UUID.test(item.id) ||
+       MOBILE_WORKER_PATTERN.exec(location.pathname)?.[1]?.toLowerCase()!==item.id.toLowerCase()) return;
+    // Never automatically replay a checkout which MAY have been submitted before
+    // a reload or a browser kill. Recovery is ownership-only.
+    if(state.running) return;
+    state.running=true;state.current=item.name;state.bundleRunner='same-tab';
+    prepareBundleRunner();
+    showMobileWorkerMessage('Fab Collector: checking FREE Bundle on this tab. Complete any human verification here. Keep Firefox in the foreground.');
+    const stats={inspected:0,accepted:0,already:0,skipped:0,failed:0,uncertain:0,
+      dryRuns:0,verified:0,carted:0,bundleReview:0,...checkpoint.stats};
+    let result=null,stopReason=null;
+    try {
+      const prior=history[`bundle:${item.id}`];
+      if (checkpoint.current?.phase==='checkout_pending' ||
+          ['checkout_pending','checkout_uncertain'].includes(prior?.result)) {
+        showMobileWorkerMessage('Fab Collector: a checkout may already have been submitted. Verifying ownership ONLY; no repeat checkout.');
+        result=await recoverPendingBundle(item);
+      } else {
+        result=await processBundleCheckout(item,{...checkpoint.options,dryRun:false});
+      }
+      if(result==='verified') stats.verified++;
+      else if(result==='already') stats.already++;
+      else if(result==='skipped') stats.skipped++;
+      else if(result==='dryRun') stats.dryRuns++;
+      else if(result==='bundleReview') stats.bundleReview++;
+    } catch(e) {
+      stopReason=String(e?.message||e);
+      if(e instanceof UnknownPostResultError ||
+         ['checkout_pending','checkout_uncertain'].includes(history[`bundle:${item.id}`]?.result)) {
+        stats.uncertain++;
+        record(item,'checkout_uncertain','Android worker: '+stopReason);
+      } else if(e instanceof BundleReviewError) {
+        stats.bundleReview++;
+        record(item,'needs_review',stopReason);
+      } else {
+        stats.failed++;
+        record(item,'failed',stopReason);
+      }
+      state.lastError=stopReason;state.stop=true;
+      trace('error','mobile-worker-stopped',item,stopReason);
+      console.error(PREFIX,'Android Bundle runner stopped:',item.name,stopReason);
+    } finally {
+      state.running=false;
+      checkpoint.stats={...stats};
+      checkpoint.completed=[...new Set([...checkpoint.completed,`bundle:${item.id}`])];
+      checkpoint.current=null;
+      // Never discard an uncertain submission; keep it locked in history.
+      checkpoint.mobile={...job,mode:stopReason?'manual':'returning',
+        result:result||'needs_review',error:stopReason};
+      saveCheckpoint();
+      refreshPanel();
+    }
+    if(stopReason) {
+      showMobileWorkerMessage('Fab Collector paused: '+stopReason+
+        ' Review this Bundle. Return to the search page when ready, then inspect Resume saved batch.',true);
+      return;
+    }
+    if(job.returnUrl && new URL(job.returnUrl).origin===location.origin) {
+      showMobileWorkerMessage('Fab Collector: Bundle processed; returning to search and resuming saved batch…');
+      await sleep(600);
+      location.replace(job.returnUrl);
+    }
+  }
+  function maybeAutoResumeMobile() {
+    if(!MOBILE || !checkpoint?.mobile || checkpoint.mobile.mode!=='returning') return;
+    const url=new URL(checkpoint.mobile.returnUrl||location.origin);
+    if(location.pathname!==url.pathname || location.search!==url.search) return;
+    checkpoint.mobile=null;saveCheckpoint();
+    trace('info','mobile-continue',null,'Returned from same-tab Bundle, resuming saved queue');
+    // Dynamic cards can appear after document-idle; checkpoint.queue is also
+    // restored in start(), so no re-claim or lost progress occurs.
+    setTimeout(()=>{
+      if(!state.running) resumeSavedBatch().catch(e=>console.error(PREFIX,e));
+    },1100);
   }
   async function start({ limit = 1, delayMs = 3000, autoScroll = false,
     tier = 'professional', fallbackToPersonal = true,
@@ -1882,6 +2023,8 @@
       throw Error('delayMs must be an integer >= 1500');
     if (!['professional','personal'].includes(tier)) throw Error('Unknown tier');
     if (typeof fallbackToPersonal !== 'boolean') throw Error('Invalid fallbackToPersonal');
+    if (MOBILE && MOBILE_WORKER_PATTERN.test(location.pathname))
+      throw Error('Open a Fab search/category page to start a batch; this is a Bundle detail page.');
     if (!dryRun && !csrf()) throw Error('Fab CSRF cookie unavailable; sign in.');
     if (typeof includeBundles !== 'boolean' || typeof onlyBundles !== 'boolean') throw Error('Invalid Bundle options');
     if (onlyBundles && !includeBundles) throw Error('onlyBundles requires includeBundles=true');
@@ -1895,7 +2038,7 @@
     if (!resumeCheckpoint) processedThisSession.clear();
     // The Claim batch click itself authorizes this batch. No browser confirm dialogs.
     // Open a reusable Bundle runner synchronously, while the click gesture is active.
-    if (includeBundles && !dryRun) prepareBundleRunner();
+    if (includeBundles && !dryRun && !MOBILE) prepareBundleRunner();
     Object.assign(state, { running: true, paused: false, stop: false, lastError: null,
       connection: 'online', nextCheckAt: null, pendingNetworkResource: null,
       batchLimit: limit, batchInspected: 0 });
@@ -2035,6 +2178,17 @@
           state.batchInspected = stats.inspected;
           state.current = item.name;
           refreshPanel();
+          if(MOBILE && item.kind==='bundle' && !dryRun) {
+            try {
+              mobileHandoffToBundle(item,stats);
+              mobileHandoff=true;
+              break;
+            } catch(e) {
+              state.lastError=String(e.message||e);state.stop=true;
+              console.error(PREFIX,'Android same-tab handoff failed:',e);
+              break;
+            }
+          }
           try {
             const result = item.kind === 'bundle'
               ? await processBundleCheckout(item, {tier, fallbackToPersonal, dryRun})
@@ -2089,10 +2243,16 @@
           refreshPanel();
           if (!state.stop) await responsiveWait(delayMs);
         }
+        if(mobileHandoff) break;
       }
     } catch (e) {
       if (!(e instanceof StoppedError)) throw e;
     } finally {
+      if(mobileHandoff) {
+        // Navigation reloads this script in the Bundle detail tab. The saved
+        // checkpoint belongs to that worker, NOT a finished batch.
+        state.running=false;state.current=null;
+      } else {
       state.running = false;
       state.current = null;
       state.activeBundleItem=null;
@@ -2128,6 +2288,7 @@
       if (stats.verified) log(`${stats.verified} Bundle(s) verified as acquired in My Library.`);
       else if (seenBundles.size && !includeBundles) warn(`${seenBundles.size} Bundle(s) observed but disabled for this batch.`);
       showFinishNotice(state.lastRun);
+      }
     }
     return state.lastRun;
   }
@@ -2177,8 +2338,53 @@
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)],
       { type: 'application/json' }));
     const a = document.createElement('a');
-    a.href = url; a.download = 'fab-collector-v2.7.7-history.json'; a.click();
+    a.href = url; a.download = 'fab-collector-v2.8.0-history.json'; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+  function validateImportedHistory(payload) {
+    // Export History JSON contains {history: {...}}. Reject diagnostics and
+    // unrelated JSON; never import credentials or other localStorage entries.
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+        !payload.history || typeof payload.history !== 'object' || Array.isArray(payload.history))
+      throw Error('This is not a Fab Collector history export JSON.');
+    const entries = Object.entries(payload.history);
+    if (entries.length > 200000) throw Error('Import has too many history entries.');
+    const accepted=[]; let invalid=0;
+    for (const [key,record] of entries) {
+      const id=key.startsWith('bundle:') ? key.slice(7) : key;
+      if (!UUID.test(id) || !record || typeof record!=='object' || Array.isArray(record) ||
+          typeof record.result!=='string' || record.result.length>60) {invalid++;continue;}
+      // Reject fields not needed for owned/claim history; do not allow imports
+      // to inject arbitrary values into the DOM or URLs.
+      const kind=key.startsWith('bundle:')?'bundle':'listing';
+      const clean={kind,name:String(record.name||id).slice(0,250),
+        result:record.result,tier:['personal','professional','cc-by'].includes(record.tier)?record.tier:null,
+        note:String(record.note||'').slice(0,1500),
+        url:`https://www.fab.com/${kind==='bundle'?'bundles':'listings'}/${id}`,
+        author:String(record.author||'').slice(0,200),
+        licenseUrl:/^https:\/\//.test(record.licenseUrl||'')?String(record.licenseUrl).slice(0,500):'',
+        at:String(record.at||'').slice(0,60)};
+      accepted.push([key,clean]);
+    }
+    return {accepted,invalid};
+  }
+  async function importHistoryJson(file) {
+    if (state.running) throw Error('Stop the batch before importing history.');
+    if (!file || file.size>HISTORY_IMPORT_MAX_BYTES) throw Error('History file is missing or larger than 20 MB.');
+    const payload=JSON.parse(await file.text());
+    const {accepted,invalid}=validateImportedHistory(payload);
+    if(!accepted.length) throw Error('No valid history records found; nothing imported.');
+    let added=0,kept=0;
+    for(const [key,entry] of accepted) {
+      // Existing entries always win. This includes submitted/uncertain orders:
+      // importing an older device export MUST NEVER release those locks.
+      if(Object.prototype.hasOwnProperty.call(history,key)) {kept++;continue;}
+      history[key]=entry;added++;
+    }
+    persist();refreshPanel();
+    trace('info','history-import',null,`Added ${added}, retained ${kept} existing, invalid ${invalid}`);
+    log(`History import: ${added} new, ${kept} local kept, ${invalid} invalid ignored. No checkout was submitted.`);
+    return {added,kept,invalid};
   }
   function exportCsv() {
     const escapeCsv = value => '"' + String(value ?? '').replace(/"/g, '""') + '"';
@@ -2193,7 +2399,7 @@
     const url = URL.createObjectURL(new Blob([csv], { type:'text/csv;charset=utf-8' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'fab-collector-v2.7.7-history.csv';
+    a.download = 'fab-collector-v2.8.0-history.csv';
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
@@ -2267,7 +2473,7 @@
         ? `⚠ CAPTCHA — Complete human verification in the Bundle runner. ${state.captchaPhase || ''}. The batch will resume automatically after the challenge closes.` : '';
     }
     if(savedNotice) savedNotice.textContent=checkpoint && !state.running
-      ? `Saved checkpoint: ${checkpoint.completed.length}/${checkpoint.options.limit} completed · Resume saved batch to continue.` : '';
+      ? `Saved checkpoint: ${checkpoint.completed.length}/${checkpoint.options.limit} completed${MOBILE&&checkpoint.mobile?.mode==='manual'?' · Bundle needs review on same tab':''} · Resume saved batch to continue.` : '';
     if (current) current.textContent = state.running
       ? `${state.captchaWaiting ? 'WAITING FOR CAPTCHA' : state.paused ? 'PAUSED' : state.connection === 'offline' ? 'WAITING FOR NETWORK' : 'RUNNING'}: ${state.current || 'loading'}`
       : `Idle · v${VERSION} · ${seenOnPage.size} listings + ${seenBundles.size} bundles seen`;
@@ -2317,9 +2523,10 @@
     panel = document.createElement('div');
     panel.id = 'fab-collector-v27-panel';
     panel.style.cssText = [
-      'position:fixed','right:16px','bottom:16px','width:325px','max-width:calc(100vw - 32px)',
+      'position:fixed',MOBILE?'right:8px':'right:16px',MOBILE?'bottom:60px':'bottom:16px',
+      MOBILE?'width:min(360px,calc(100vw - 16px))':'width:325px','max-width:calc(100vw - 16px)',
       'padding:13px','border-radius:12px','z-index:2147483646','background:#19202b',
-      'max-height:calc(100vh - 32px)','overflow-y:auto',
+      MOBILE?'max-height:min(72dvh,650px)':'max-height:calc(100vh - 32px)','overflow-y:auto',
       'color:#fff','box-shadow:0 4px 18px #0009','font:12px/1.5 system-ui,sans-serif'
     ].join(';');
     const title = document.createElement('div');
@@ -2381,7 +2588,7 @@
     function add(text, fn, main=false) {
       const b = document.createElement('button');
       b.type = 'button'; b.textContent = text;
-      b.style.cssText = `background:${main ? '#167f56' : '#37485c'};color:white;border:1px solid #758498;border-radius:5px;padding:6px 9px;cursor:pointer`;
+      b.style.cssText = `background:${main ? '#167f56' : '#37485c'};color:white;border:1px solid #758498;border-radius:5px;padding:${MOBILE?'10px 12px':'6px 9px'};cursor:pointer;min-height:${MOBILE?'40px':'auto'}`;
       b.onclick = () => { try { Promise.resolve(fn()).catch(e => console.error(PREFIX,e)); }
         catch(e) { console.error(PREFIX,e); } };
       buttons.appendChild(b);
@@ -2419,11 +2626,37 @@
     add('Discard saved checkpoint',discardSavedCheckpoint);
     add('Retry failed',retryFailedFromPage);
     add('Export JSON',exportHistory);
+    const importInput=document.createElement('input');
+    importInput.type='file';importInput.accept='.json,application/json';importInput.hidden=true;
+    importInput.addEventListener('change',async()=>{
+      const file=importInput.files?.[0];
+      if(!file)return;
+      try {
+        const result=await importHistoryJson(file);
+        showFinishNotice({completedTarget:true,finishReason:'history-import',
+          inspected:result.added,limit:result.added,accepted:0,verified:0,
+          already:result.kept,skipped:result.invalid,failed:0,uncertain:0});
+      } catch(e) {console.error(PREFIX,'History import failed:',e);warn(String(e.message||e));}
+      finally {importInput.value='';}
+    });
+    add('Import history JSON',()=>importInput.click());
+    buttons.appendChild(importInput);
     add('Export diagnostics',downloadDiagnostics);
     add('Export CSV',exportCsv);
     add('Hide',() => {panel.hidden=true;});
     panel.append(title,current,count,totals,progress,network,retryDetails,bundleNotice,cartNotice,captchaNotice,savedNotice,settings,limitError,buttons);
     document.body.appendChild(panel);
+    if(MOBILE) {
+      if(!mobileQuickToggle) {
+        mobileQuickToggle=document.createElement('button');
+        mobileQuickToggle.type='button';mobileQuickToggle.textContent='📦 Fab 2.8';
+        mobileQuickToggle.style.cssText='position:fixed;bottom:8px;right:8px;z-index:2147483646;background:#167f56;color:white;border:1px solid white;border-radius:99px;padding:10px 16px;font:700 14px system-ui;min-height:44px;box-shadow:0 3px 12px #0008';
+        mobileQuickToggle.onclick=()=>{panel.hidden=!panel.hidden;if(!panel.hidden)refreshPanel();};
+        document.body.appendChild(mobileQuickToggle);
+      }
+      // Do not cover the product grid as soon as the page loads.
+      panel.hidden=true;
+    }
     refreshPanel();
   }
   // Experimental one-bundle free-checkout UI automation.
@@ -2518,15 +2751,20 @@
   window.fabCollector = {
     version: VERSION, preview, start, status, report, specialReport, bundleReport, bundleAudit, approveBundleRetry,
     cartStatus, openCart, verifyBundleCheckout, claimCurrentFreeBundle,
-    exportHistory, exportCsv, downloadDiagnostics, eventLog, savedBatch, resumeSavedBatch, discardSavedCheckpoint,
+    exportHistory, exportCsv, importHistoryJson, downloadDiagnostics, eventLog, savedBatch, resumeSavedBatch, discardSavedCheckpoint,
     history: () => ({...history}), diagnostics: () => [...diagnostics.values()],
     resetSession, clearSkipped, retryNow, retryFailedFromPage, showPanel, hidePanel,
     pause() { state.paused = true; log('Paused; current request may finish'); refreshPanel(); },
     resume() { state.paused = false; forceCheck = true; log('Resumed'); refreshPanel(); },
     stop() { triggerStop(); log('Stop requested'); },
-    dispose() { window.removeEventListener('online', onlineListener); finishRunner(true); panel?.remove(); }
+    dispose() { window.removeEventListener('online', onlineListener); finishRunner(true); panel?.remove(); mobileQuickToggle?.remove(); }
   };
   log(`v${VERSION} loaded. CAPTCHA requires human verification; the waiting batch will continue automatically.`);
   if(checkpoint) log('Saved batch checkpoint detected. Use Resume saved batch to continue after a reload.');
   showPanel();
+  if(MOBILE) {
+    if(checkpoint?.mobile?.mode==='worker') {
+      setTimeout(()=>mobileWorker().catch(e=>console.error(PREFIX,'Mobile worker crashed:',e)),650);
+    } else maybeAutoResumeMobile();
+  }
 })();
