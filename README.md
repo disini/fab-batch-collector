@@ -1,8 +1,60 @@
-# Fab Batch Collector v2.7.9
+# Fab Batch Collector v2.8.0 — Desktop + Android
 
-An **unofficial, experimental** browser-console tool for collecting eligible free Fab assets. The same **Claim batch** action can scan both ordinary `/listings/` results and `/bundles/` results.
+An **unofficial, experimental** desktop-console **and Tampermonkey userscript** tool for collecting eligible free Fab assets. The same **Claim batch** action can scan both ordinary `/listings/` results and `/bundles/` results.
 
 > **Experimental warning:** The unified Bundle checkout runner has passed only offline browser simulations, **not a real multi-Bundle checkout on Fab**. The Fab website, checkout state, purchase terms and internal endpoints may change. Test **one free Bundle** first. A free checkout is still an account/order action. The script never submits a nonzero or unverifiable price, and does not solve or bypass CAPTCHA or account verification.
+
+## v2.8.0 — Android Firefox / Tampermonkey + Windows desktop
+
+### What's included
+
+| File | Purpose |
+| --- | --- |
+| `fab-batch-collector.js` | Complete desktop Chrome/Chromium console build; paste once after loading the Fab result page. |
+| `fab-batch-collector.user.js` | **Self-contained Tampermonkey userscript**, usable in **Firefox for Android** and also desktop Firefox/Chrome with Tampermonkey. Does not use any CDN or remote `@require` script. |
+| `README.md` | English reference and setup instructions. |
+| `ANDROID_SETUP_ZH.md` | Chinese tablet installation and troubleshooting guide. |
+| `CHANGELOG.md` | Version history. |
+| `tests/run-tests.js` | Offline simulation suite (76 checks). |
+
+### Install on Android tablet (Firefox + Tampermonkey)
+
+1. Install **Firefox for Android** and the **Tampermonkey extension** from the official Mozilla Add-ons store: <https://addons.mozilla.org/en-US/android/addon/tampermonkey/>.
+2. In Firefox, open Tampermonkey Dashboard → **Create a new script**; replace the sample with the **entire contents** of `fab-batch-collector.user.js`, then **Save**. Some Tampermonkey versions also offer Utilities → Import from file.
+3. Sign into <https://www.fab.com/> in the same Firefox profile. Open a Fab search/category page with Free filtering enabled.
+4. Tap the **📦 Fab 2.8** floating button (bottom right). The panel is collapsed initially to avoid obscuring the asset grid.
+5. Keep Auto-scroll checked, start with **Test Bundle ×1** or a batch of 5–10 resources, and verify in My Library before increasing the quantity.
+6. **Important:** On Android a Bundle is processed using **same-tab navigation**, not a popup. The Collector saves its checkpoint before navigating to the Bundle, processes Fab's *own* free checkout, then navigates back and resumes the remaining saved queue. **Keep the Firefox tab foregrounded**; Android may suspend or terminate background tabs. If a browser kill or reload interrupts a batch, reopen the saved search and select **Resume saved batch**. It will not blindly repeat potentially submitted orders.
+7. Complete hCaptcha yourself if requested. No CAPTCHA imagery/answer detection or challenge bypass is implemented. An uncertain checkout **stops for manual review** rather than retrying the submission.
+
+The `@match` is limited to `https://www.fab.com/*`. The userscript runs at document-idle with `@noframes` and `@grant none`. Checkout iframe access relies only on the same-origin documents accessible to the page; cross-origin verification frames are never accessed or manipulated.
+
+**Mobile scope:** Free ordinary Listings use the existing server-accepted Listing action. Free Bundles use the same zero-total/offer-ID/license checks and write-ahead logging as the desktop code, but on a **single tab**. Persistent state is kept in Fab origin's localStorage. Mobile behavior has been simulated offline, **not tested against a logged-in Fab account on a physical Android tablet**. Android Chrome does not provide the desktop DevTools Console workflow and is not the recommended mobile target.
+
+### Windows desktop
+
+Keep using `fab-batch-collector.js` in Chrome/Chromium DevTools Console exactly as before. On desktop this remains the existing **single reusable child-window** Bundle runner. Alternatively install `fab-batch-collector.user.js` through Tampermonkey for automatic injection on each Fab page. **Do not run both entrypoints on the same page**; choose one.
+
+### Transfer claim history between computer and tablet
+
+1. On the first device, open the panel and select **Export JSON**; save the exported `fab-collector-v2.8.0-history.json`.
+2. Transfer that JSON file to the other device by your preferred safe file transfer method.
+3. On the second device, select **Import history JSON** and choose the file.
+4. The importer validates resource IDs, imports **only missing IDs** and **never overwrites existing entries**, in particular never clears `checkout_pending`, `checkout_uncertain`, or other anti-replay records. It does not import cookies, credentials, checkpoints or a running job; nor does it verify prior Library ownership. Review the import log/summary.
+5. Each browser/profile has its own localStorage. Export/import is manual, not real-time sync.
+
+**Warning:** If a resource is `accepted`, that records Fab's server acceptance of the Listing request, not an independently verified Library audit. A Bundle is counted `verified` only when the Collector can establish an appropriate official success signal; unknown outcomes remain locked until reviewed. Importing history from another device should be done before starting a new batch, not concurrently with an active job.
+
+### Recovery and limitations
+
+- **Mobile job handoff:** A Bundle job saves `checkpoint.mobile` with `mode:worker` before navigation. After a successful/known-safe outcome it sets `mode:returning`, returns to the original search URL and auto-resumes. The saved queue and completed IDs prevent previously processed resources from being resubmitted.
+- **Interrupted/uncertain checkout:** If the tab reloads after `checkout_pending`, only an ownership-only recovery is attempted. If success is not conclusive, the worker stays on the Bundle page for review and offers **Return to search (keep checkpoint)**. It will not click Add to library twice.
+- **Popup restrictions:** The Android path does not open a new window. Desktop still uses a popup, falling back to a visible same-origin iframe when permitted by the site.
+- **Large catalogs:** Auto-scroll improves loading but does not guarantee every Fab asset or every server-side result page will be returned. A stalled scan shows an incomplete-finish notice and preserves its checkpoint.
+- **Foreground requirement:** The Android browser/OS may suspend JavaScript, cancel background network activity, or discard a tab. No Android background-service guarantee exists.
+- **Legal/checkout state:** Only zero-cost offers with explicit matching license/offer identity are submitted using Fab's official UI. A new captcha, charge, uncertain price, or incomplete ownership proof stops the relevant automation.
+
+**Offline test coverage:** 76 Node VM/mock checks (68 previous + 8 new Android handoff, safe pending recovery, history import and touch UI checks). These tests make **no Fab API calls** and cannot prove that the Fab site or Android browser will behave the same way. To run: `node tests/run-tests.js`.
 
 ## v2.7.9 — Keep searching beyond the first loaded results; show an end-of-run popup
 
