@@ -1,5 +1,5 @@
 /**
- * Fab Batch Collector v2.7.8 — unofficial, experimental
+ * Fab Batch Collector v2.7.9 — unofficial, experimental
  * https://github.com/disini/fab-batch-collector
  * Adapted from Bathur's Fab Batch Add Enhanced:
  * https://gist.github.com/Bathur/4cc1ab17a2b09e706485eb95307ac73f
@@ -9,7 +9,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '2.7.8';
+  const VERSION = '2.7.9';
   const PREFIX = '[FabCollector]';
   const HISTORY_KEY = 'fab-batch-collector-v2.1-history';
   const V2_KEY = 'fab-batch-collector-v2';
@@ -62,6 +62,7 @@
   const MIN_BATCH = 1;
   const MAX_BATCH = 99999;
   const MAX_BUNDLES_IN_CART = 40; // Keep the Fab cart small; check out before collecting more.
+  const MAX_DISCOVERY_STALLS = 9; // Repeated lazy-load checks; do not mistake a slow server for completion.
   const bundleCartedInSession = new Map();
   let checkpoint = null;
   const journal = [];
@@ -98,7 +99,7 @@
   // Checkpoints contain public listing IDs, progress and selected settings, never
   // credentials, CSRF values, CAPTCHA responses, session cookies or tokens.
   function validCheckpoint(raw) {
-    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7',VERSION].includes(raw.version) && raw.options &&
+    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7','2.7.8',VERSION].includes(raw.version) && raw.options &&
       Number.isInteger(raw.options.limit) && raw.options.limit >= MIN_BATCH &&
       raw.options.limit <= MAX_BATCH && Array.isArray(raw.queue) &&
       Array.isArray(raw.completed) && raw.stats &&
@@ -170,7 +171,7 @@
         .map(([id,h])=>({id,...h}))};
     const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
     const link=document.createElement('a');link.href=url;
-    link.download='fab-collector-v2.7.8-diagnostics.json';link.click();
+    link.download='fab-collector-v2.7.9-diagnostics.json';link.click();
     setTimeout(()=>URL.revokeObjectURL(url),1500);
   }
 
@@ -1756,6 +1757,9 @@
   function scrollers() {
     const list = [document.scrollingElement];
     for (const e of document.querySelectorAll('main, section, div')) {
+      if (e.closest?.('#fab-collector-v27-panel') || e.closest?.('#fab-collector-finish-notice')) continue;
+      // Never scroll dropdowns, the Collector panel, or unrelated sidebars.
+      if (!e.querySelector?.('a[href*="/listings/"],a[href*="/bundles/"]')) continue;
       const css = getComputedStyle(e);
       if (/(auto|scroll)/.test(css.overflowY) &&
           e.scrollHeight > e.clientHeight + 150 && e.clientHeight > 200) list.push(e);
@@ -1763,23 +1767,107 @@
     return [...new Set(list.filter(Boolean))].sort((a,b) =>
       (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight));
   }
-  async function scrollMore() {
-    // Scroll in steps: jumping straight to the bottom can miss virtualized/lazy items.
+  function findMoreResultsButton() {
+    // Only interact with explicit results/pagination controls, never Buy now,
+    // cart, unrelated filter controls or external navigation links.
+    const matches = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+      if (el.disabled || el.getAttribute?.('aria-disabled') === 'true' || el.closest?.('#fab-collector-v27-panel')) return false;
+      const label=(el.innerText || el.textContent || el.getAttribute?.('aria-label') || '').trim().replace(/\s+/g,' ');
+      if (!/^(?:load more|show more results|show more assets|view more results|load more results|next page|加载更多|查看更多结果|下一页)$/i.test(label)) return false;
+      const r=el.getBoundingClientRect?.();
+      return !!r && r.width>0 && r.height>0;
+    });
+    // Never click an ambiguous control automatically.
+    return matches.length===1 ? matches[0] : null;
+  }
+  async function scrollMore(attempt = 0) {
+    // Fab uses incremental/lazy loading. Discovering no NEW cards for a few
+    // seconds does not mean the search catalog is exhausted.
     const before = seenOnPage.size + seenBundles.size;
-    let moved = false;
-    for (const el of scrollers().slice(0, 3)) {
+    const roots = scrollers().slice(0, 3);
+    let moved = false, atEnd = true, nudged = false, loadMoreClicked = false;
+    for (const el of roots) {
       if (state.stop) break;
       const max = Math.max(0, el.scrollHeight - el.clientHeight);
-      const target = Math.min(max, el.scrollTop + Math.max(250, Math.floor(el.clientHeight * 0.85)));
-      if (target > el.scrollTop + 1) {
-        el.scrollTop = target;
-        moved = true;
+      const old=el.scrollTop;
+      // First sweep steadily forward (don't skip lazy IntersectionObservers).
+      const step = Math.max(300, Math.floor(el.clientHeight * 0.9));
+      const target = Math.min(max, old + step);
+      if (target > old + 1) {el.scrollTop = target; moved = true;}
+      const endReached = max - el.scrollTop <= 3;
+      if (!endReached) atEnd=false;
+      if (endReached && attempt>0 && max>150) {
+        // Re-enter the bottom sentinel. Some Fab result loaders only fire when
+        // their IntersectionObserver toggles from off-screen to on-screen.
+        const retreat=Math.max(180, Math.floor(el.clientHeight*0.7));
+        el.scrollTop=Math.max(0,max-retreat);
+        await responsiveWait(250);
+        el.scrollTop=max;
+        nudged=true;
       }
     }
-    await responsiveWait(1200);
+    // Some catalog modes expose an explicit Load more / Next page button.
+    // Click only a unique visible results control; do NOT synthesize unknown
+    // API pagination URLs or navigate away from the running Console script.
+    if (atEnd || (!moved && attempt>0)) {
+      const more=findMoreResultsButton();
+      if(more){more.click();loadMoreClicked=true;}
+    }
+    // Delayed responses can take several seconds. Back off gradually instead
+    // of declaring the whole 20k+ result set finished after five 1.2s polls.
+    const waitMs = Math.min(8500, 1400 + attempt * 850);
+    await responsiveWait(waitMs);
     collect();
     collectBundles();
-    return { grew: seenOnPage.size + seenBundles.size > before, moved };
+    const grew = seenOnPage.size + seenBundles.size > before;
+    return {grew,moved,nudged,atEnd,loadMoreClicked,waitMs};
+  }
+  function finishReasonText(reason) {
+    return ({
+      'target-reached':'Reached the configured batch limit',
+      'load-stalled':'More assets could not be loaded; batch INCOMPLETE, checkpoint saved',
+      'page-exhausted':'No more eligible assets are visible; batch INCOMPLETE',
+      'stopped':'Task stopped (manual stop or safety check)',
+      'ended':'Batch ended'
+    })[reason] || 'Batch ended';
+  }
+  function showFinishNotice(result) {
+    // This is an END-OF-RUN notice, not a pre-checkout confirmation.
+    // An in-page modal is visible even if Chrome suppresses background-tab alerts.
+    try {
+      document.getElementById('fab-collector-finish-notice')?.remove();
+      const layer=document.createElement('div');
+      layer.id='fab-collector-finish-notice';
+      layer.setAttribute('role','alertdialog');
+      layer.setAttribute('aria-label','Fab Batch Collector batch ended');
+      layer.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;background:#000a;padding:16px';
+      const dialog=document.createElement('div');
+      dialog.style.cssText='background:#182231;color:#fff;max-width:440px;width:100%;border:1px solid #5b7090;border-radius:12px;padding:22px;box-shadow:0 10px 35px #000c;font:14px/1.55 system-ui,sans-serif';
+      const heading=document.createElement('div');
+      heading.style.cssText='font-weight:700;font-size:19px;margin-bottom:12px';
+      heading.textContent=result.completedTarget ? '✔ Fab Collector — Batch limit reached' : '⚠ Fab Collector — Batch stopped';
+      const info=document.createElement('div');
+      info.style.cssText='white-space:pre-line;overflow-wrap:anywhere';
+      info.textContent=[
+        finishReasonText(result.finishReason),
+        `Checked: ${result.inspected} / ${result.limit}`,
+        `Listing accepted: ${result.accepted}; Bundle verified: ${result.verified}`,
+        `Already: ${result.already}; Skipped: ${result.skipped}; Failed: ${result.failed}; Uncertain: ${result.uncertain}`,
+        result.finishReason==='load-stalled' ? 'Fab returned no further cards after repeated scrolling. Resume saved batch later; previous accepted items will NOT be resubmitted.' :
+          result.finishReason==='page-exhausted' ? 'Enable Auto-scroll, or open more results and resume the saved batch.' :
+          result.stopped ? 'Review the Console and saved checkpoint before retrying.' : 'Batch run completed.'
+      ].join('\n');
+      const actions=document.createElement('div');
+      actions.style.cssText='display:flex;justify-content:flex-end;margin-top:18px';
+      const dismiss=document.createElement('button');
+      dismiss.type='button';dismiss.textContent='OK — Close';
+      dismiss.style.cssText='background:#2b9bcb;color:white;border:0;border-radius:6px;padding:9px 16px;cursor:pointer';
+      dismiss.addEventListener('click',()=>layer.remove());
+      actions.appendChild(dismiss);
+      dialog.append(heading,info,actions);layer.appendChild(dialog);
+      document.body.appendChild(layer);
+      if ('title' in document) document.title=`${result.completedTarget?'✔':'⚠'} Fab Collector — ${result.inspected}/${result.limit} — `+document.title.replace(/^[✔⚠] Fab Collector — \d+\/\d+ — /,'');
+    } catch(e) {warn('Could not display finish popup:',e?.message||e);}
   }
   async function waitIfPaused() {
     while (state.paused && !state.stop) await sleep(200);
@@ -1885,6 +1973,7 @@
     state.batchInspected=stats.inspected;
     refreshPanel();
     let stalls = 0;
+    let finishReason = null;
     let blockBundles = false;
     let lastUncertainBundle = null;
     try {
@@ -1904,19 +1993,32 @@
         const todo=decisions.filter(x=>x.result.eligible).map(x=>x.item);
         if (!todo.length) {
           // Make a zero-work run diagnosable instead of silently claiming success.
-          if (!autoScroll || stalls >= 5) {
+          if (!autoScroll || stalls >= MAX_DISCOVERY_STALLS) {
+            finishReason = autoScroll ? 'load-stalled' : 'page-exhausted';
             const excluded=decisions.filter(x=>!x.result.eligible);
             if (excluded.length) {
-              console.table(excluded.map(x=>({name:x.item.name,kind:x.item.kind,
+              // Hundreds or thousands of already-processed items should not
+              // flood DevTools with one table row per accepted claim.
+              console.table(excluded.slice(0,20).map(x=>({name:x.item.name,kind:x.item.kind,
                 history:x.result.previous,reason:x.result.reason})));
-              log(`No eligible resources: ${excluded.length} discovered resources excluded. See table above; no checkout was attempted.`);
-              trace('warning','batch-no-eligible',null,
-                excluded.map(x=>`${x.item.kind}:${x.result.previous}:${x.result.reason}`).slice(0,12).join(' | '));
-            } else log('No unprocessed resources were discovered on this page.');
+              warn(`No NEW eligible resources after scanning ${excluded.length} known items. `+
+                `${autoScroll ? `Fab did not load additional cards after ${stalls} attempts` : 'Auto-scroll is disabled'}. `+
+                `Stopped at ${stats.inspected}/${limit}; not a completed ${limit}-item batch. `+
+                'The earlier accepted claims remain recorded; the incomplete queue is resumable.');
+              trace('warning','batch-discovery-stalled',null,
+                `${finishReason}; checked=${stats.inspected}/${limit}; seen=${seenOnPage.size+seenBundles.size}; excluded=${excluded.length}`);
+            } else warn(`No unprocessed resources discovered; ${finishReason}, ${stats.inspected}/${limit}.`);
             break;
           }
-          const { grew, moved } = await scrollMore();
-          stalls = (grew || moved) ? 0 : stalls + 1;
+          const {grew,moved,atEnd,loadMoreClicked} = await scrollMore(stalls);
+          // Going forward through a long page is normal. Only count failed
+          // attempts near the end (or when the page no longer scrolls).
+          stalls = grew ? 0 : (atEnd || !moved ? stalls+1 : 0);
+          if(grew) log(`More Fab cards discovered: ${seenOnPage.size} listings + ${seenBundles.size} bundles.`);
+          else if(stalls && (stalls===1 || stalls%3===0))
+            log(`Waiting for more Fab results (${stalls}/${MAX_DISCOVERY_STALLS}); `+
+              `seen ${seenOnPage.size+seenBundles.size}, checked ${stats.inspected}/${limit}`+
+              (loadMoreClicked?' · clicked Load more':'')+'.');
           refreshPanel();
           continue;
         }
@@ -1998,11 +2100,15 @@
         state.connection = state.stop ? 'stopped' : state.connection;
         state.nextCheckAt = null;
       }
-      state.lastRun = { ...stats, limit, stopped: state.stop, at: new Date().toISOString() };
+      finishReason = state.stop ? 'stopped' : stats.inspected>=limit ? 'target-reached' :
+        (finishReason || 'ended');
+      const completedTarget = finishReason === 'target-reached';
+      state.lastRun = { ...stats, limit, stopped: state.stop, finishReason, completedTarget,
+        at: new Date().toISOString() };
       if(!dryRun && checkpoint){
         checkpoint.stats={...stats};
-        if(!state.stop && !stats.uncertain && !stats.bundleReview) clearCheckpoint();
-        else saveCheckpoint();
+        if(completedTarget && !state.stop && !stats.uncertain && !stats.bundleReview) clearCheckpoint();
+        else saveCheckpoint(); // Preserve remaining work after lazy-loader stall.
       }
       refreshPanel();
       log('Finished:', state.lastRun, 'Total status:', status());
@@ -2021,6 +2127,7 @@
       }
       if (stats.verified) log(`${stats.verified} Bundle(s) verified as acquired in My Library.`);
       else if (seenBundles.size && !includeBundles) warn(`${seenBundles.size} Bundle(s) observed but disabled for this batch.`);
+      showFinishNotice(state.lastRun);
     }
     return state.lastRun;
   }
@@ -2169,7 +2276,7 @@
       progress.textContent = state.running
         ? `This batch: ${state.batchInspected} / ${state.batchLimit} inspected · ${Math.round(100 * state.batchInspected / (state.batchLimit || 1))}%`
         : last
-          ? `Last batch: ${last.inspected}/${last.limit || '?'} checked · ${last.accepted} library requests · ${last.verified} verified Bundles · ${last.failed} failed${last.stopped ? ' (stopped)' : ''}`
+          ? `Last batch: ${last.inspected}/${last.limit || '?'} checked · ${last.accepted} library requests · ${last.verified} verified Bundles · ${last.failed} failed · ${finishReasonText(last.finishReason)}${last.completedTarget ? '' : ' · Check checkpoint'}`
           : `Ready · ${Object.keys(history).length} saved history entries`;
     }
     if (network) {
