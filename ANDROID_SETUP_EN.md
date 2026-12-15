@@ -1,4 +1,4 @@
-# Fab Batch Collector v2.8.1: Android Tablet Setup Guide
+# Fab Batch Collector v2.9.0: Android Tablet Setup Guide
 
 ## 1. Files Included
 
@@ -48,10 +48,20 @@ On Windows, you can continue pasting `fab-batch-collector.js` into the Fab page'
 - **History import fails:** Select a `.json` file produced by **Export JSON**, not **Export CSV** or **Export diagnostics**. The import file size limit is 20 MB.
 - **Bundle processing does not continue:** Inspect the saved checkpoint and history for `checkout_uncertain`. Do not erase history and blindly resubmit potentially completed checkouts.
 
-## 8. v2.8.1: Continuing Beyond 120 Assets with Cursor Pagination
+## 8. v2.9.0: Continuing Beyond 120 Assets with Cursor Pagination
 
 When infinite scrolling no longer adds cards, the script attempts to discover additional assets through Fab's read-only search endpoint, `GET /i/listings/search`, using the returned `cursors.next` pagination cursor. For the current 3D Models category at `/category/3d-model?is_free=1`, the script includes a specific mapping to `listing_types=3d-model`. API fallback is disabled for some unrecognized categories to avoid searching an incorrect category.
 
 If a batch stops partway through, **return to the same search page URL** and select **Resume saved batch**. Do not clear your history or checkpoint merely because a run stopped at 120 assets. Existing claim records remain saved and are not automatically resubmitted.
 
 The panel's **Discovery** line indicates whether the script is using `page auto-scroll` or `read-only cursor API`, along with the number of API pages retrieved. If Fab responds with HTTP 401, 403, or 429, the script stops or handles the condition conservatively; it does not bypass website verification or rate limits. These changes have been tested with offline simulations and still require validation on the live Fab website.
+
+## v2.9.0: Cart staging on Android
+
+The Tampermonkey panel now includes **Claim mode** (Direct, Cart, Hybrid) and **Cart batch** (1–400). Hybrid stages zero-price Bundles and directly claims Listings; Cart also attempts to stage eligible standard-license Listings. If a cart batch is staged, use **Review FREE cart checkout** and manually verify that Fab shows a zero-total order before submitting it. A staged cart item is **not a successful acquisition**. Keep the app in the foreground, and do not discard pending/uncertain records without checking the Fab cart and order status.
+
+The experimental cart mode may behave differently on Android due to mobile navigation and browser lifecycle; test a single free Bundle first.
+
+### Parallel Direct mode (v2.9.1)
+
+In the panel set **Parallel direct listings** (1–8, default 4). Listings may be submitted in overlapping groups; Bundle checkout remains sequential, and the script retains per-item history and checkpoint safeguards. Avoid background tab suspension during long Android batches.

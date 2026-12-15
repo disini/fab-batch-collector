@@ -1,12 +1,29 @@
-# Fab Batch Collector v2.8.1 — Desktop + Android
+### Parallel Direct Listing mode (v2.9.1)
+
+The default **Direct** mode supports `directConcurrency` from 1 to 8 (default 4), controlled by **Parallel direct listings** in the panel. It sends separate, independently verified, zero-price `add-to-library` requests in bounded overlapping groups; it does **not** claim that a single multi-ID Bulk API exists. Bundle checkouts are always sequential. A prior write-ahead marker is kept for each Listing, and uncertain submissions are not replayed automatically. Start with 2–4 and monitor for 429s or errors; the official server may limit throughput.
+
+Example: `fabCollector.start({limit:200,autoScroll:true,mode:'direct',directConcurrency:4,includeBundles:true})`.
+
+# Fab Batch Collector v2.9.0 — Desktop + Android
+
+## New in v2.9.0: Direct / Cart / Hybrid (experimental)
+
+The collection panel now offers **Claim mode** and **Cart batch** (1–400, default 25). **Direct** is the existing proven pathway (Listing direct-to-library API and Bundle official one-at-a-time zero-price checkout). **Hybrid** claims Listings directly while placing eligible free Bundles into Fab's official cart. **Cart** additionally attempts to stage Listings with an unambiguous Fab `listingLicenseId`; Listings lacking the exact license mapping safely fall back to Direct.
+
+Cart staging checks the official cart response **after every addition**, requires uniquely identifiable cart lines and explicitly zero amounts, and stops if the cart is not initially empty or is changed elsewhere. Previously submitted/uncertain cart operations are write-ahead recorded and must never be blindly retried. A batch stops at the configured cart limit, displays a completion dialog with a **Review FREE cart checkout** action, and saves its checkpoint.
+
+**Important limitation:** v2.9.0 automates *cart staging*, **not multi-item checkout submission**. You must inspect the official cart and finish the zero-total order yourself at `https://www.fab.com/cart`. Cart items are marked `carted`, **not owned**; the script does not claim that cart checkout succeeded merely because child assets are already owned. Do not discard or retry uncertain cart operations before investigating the official cart. Run `fabCollector.performanceReport()` for basic elapsed-time metrics. This implementation may not be faster for already-direct-claimable Listings: compare modes on a small test batch.
+
+No hCaptcha challenges are solved or bypassed. This uses Fab's undocumented internal cart API and therefore requires live verification; always test on a small batch before larger runs. The existing desktop and Android userscript entry points remain available.
+
 
 An **unofficial, experimental** desktop-console **and Tampermonkey userscript** tool for collecting eligible free Fab assets. The same **Claim batch** action can scan both ordinary `/listings/` results and `/bundles/` results.
 
 > **Experimental warning:** The unified Bundle checkout runner has passed only offline browser simulations, **not a real multi-Bundle checkout on Fab**. The Fab website, checkout state, purchase terms and internal endpoints may change. Test **one free Bundle** first. A free checkout is still an account/order action. The script never submits a nonzero or unverifiable price, and does not solve or bypass CAPTCHA or account verification.
 
-## v2.8.1 — Cursor fallback for infinite-scroll stalls (120 cards)
+## v2.9.0 — Cursor fallback for infinite-scroll stalls (120 cards)
 
-**Problem fixed:** Fab sometimes stops appending results to the page DOM after 120 (or another finite number of) cards. The old scroll-only collector stopped even when thousands of catalogue records remained. v2.8.1 first scrolls the actual result grid, then **uses same-origin, read-only GET `/i/listings/search` cursor pagination** when new DOM cards stop appearing.
+**Problem fixed:** Fab sometimes stops appending results to the page DOM after 120 (or another finite number of) cards. The old scroll-only collector stopped even when thousands of catalogue records remained. v2.9.0 first scrolls the actual result grid, then **uses same-origin, read-only GET `/i/listings/search` cursor pagination** when new DOM cards stop appearing.
 
 - On `/category/3d-model?is_free=1`, the fallback retains the **3D model** and **free-only** filters with `listing_types=3d-model` and `is_free=1`, and uses the API's opaque `cursors.next`. It never decodes, invents, or skips cursor values. Query facets for supported search and channel pages are also retained.
 - The read-only cursor results are fed into the **same existing Listing / Bundle task queue**. License and zero-price verifications, write-ahead checkpoints, rate-limit responses, and CAPTCHA handling remain unchanged. Search results alone are **not** proof that an offer is free.
@@ -14,9 +31,9 @@ An **unofficial, experimental** desktop-console **and Tampermonkey userscript** 
 - Unknown category path mappings deliberately disable the API fallback instead of scanning the wrong category. A checkpoint from another search scope is rejected when resuming. The panel shows whether it is using page scrolling or read-only cursor pagination.
 - 84 offline tests passed, including a reproduction with 120 previously processed resources and a 121st item on cursor page six. **Not verified against live Fab pagination or authenticated sessions**; the endpoint is undocumented and may change.
 
-**To resume a v2.8.0 stalled batch:** stay on the same Fab category URL, load v2.8.1, and click **Resume saved batch**. Do **not** discard the previous checkpoint just because it says `120/1000`. If your run already has no saved checkpoint, start a new batch; accepted history is retained and excluded from resubmission. Check `fabCollector.status().catalogPages`, `fabCollector.status().catalogMode`, and `fabCollector.savedBatch()?.discovery` for pagination diagnostics.
+**To resume a v2.9.0 stalled batch:** stay on the same Fab category URL, load v2.9.0, and click **Resume saved batch**. Do **not** discard the previous checkpoint just because it says `120/1000`. If your run already has no saved checkpoint, start a new batch; accepted history is retained and excluded from resubmission. Check `fabCollector.status().catalogPages`, `fabCollector.status().catalogMode`, and `fabCollector.savedBatch()?.discovery` for pagination diagnostics.
 
-## v2.8.0 — Android Firefox / Tampermonkey + Windows desktop
+## v2.9.0 — Android Firefox / Tampermonkey + Windows desktop
 
 ### What's included
 
@@ -49,7 +66,7 @@ Keep using `fab-batch-collector.js` in Chrome/Chromium DevTools Console exactly 
 
 ### Transfer claim history between computer and tablet
 
-1. On the first device, open the panel and select **Export JSON**; save the exported `fab-collector-v2.8.1-history.json`.
+1. On the first device, open the panel and select **Export JSON**; save the exported `fab-collector-v2.9.0-history.json`.
 2. Transfer that JSON file to the other device by your preferred safe file transfer method.
 3. On the second device, select **Import history JSON** and choose the file.
 4. The importer validates resource IDs, imports **only missing IDs** and **never overwrites existing entries**, in particular never clears `checkout_pending`, `checkout_uncertain`, or other anti-replay records. It does not import cookies, credentials, checkpoints or a running job; nor does it verify prior Library ownership. Review the import log/summary.

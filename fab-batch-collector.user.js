@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Fab Batch Collector — Desktop + Android
 // @namespace    https://github.com/disini/fab-batch-collector
-// @version      2.8.1
-// @description  Collect eligible FREE Fab listings and bundles with safe checkpoints; supports Android same-tab runner.
+// @version      2.9.1
+// @description  Parallel free Listing collection with guarded Bundle checkout and recovery.
 // @author       Fab Batch Collector Contributors
 // @match        https://www.fab.com/*
 // @run-at       document-idle
@@ -11,7 +11,7 @@
 // ==/UserScript==
 
 /**
- * Fab Batch Collector v2.8.1 — Desktop + Android (unofficial, experimental)
+ * Fab Batch Collector v2.9.1 — Desktop + Android (unofficial, experimental)
  * https://github.com/disini/fab-batch-collector
  * Adapted from Bathur's Fab Batch Add Enhanced:
  * https://gist.github.com/Bathur/4cc1ab17a2b09e706485eb95307ac73f
@@ -21,7 +21,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '2.8.1';
+  const VERSION = '2.9.1';
   const PREFIX = '[FabCollector]';
   const HISTORY_KEY = 'fab-batch-collector-v2.1-history';
   const V2_KEY = 'fab-batch-collector-v2';
@@ -66,6 +66,8 @@
     licenseCounts: { professional: 0, personal: 0, 'cc-by': 0 },
     bundlesCarted: 0, bundlesVerified: 0, bundlesSkipped: 0, bundleNeedsReview: 0,
     cartStatus: 'not-checked', lastCartCheck: null,
+    claimMode: 'direct', cartBatchSize: 25, cartStaged: 0, directConcurrency: 4,
+    metrics: {listingMs:0, listingCount:0, cartMs:0, cartCount:0, checkoutUiMs:0},
     bundleRunner: 'idle', bundlesCheckoutPending: 0,
     captchaWaiting: false, captchaPhase: null, captchaStartedAt: null, captchaResolutions: 0,
     catalogPages: 0, catalogMode: 'dom', catalogLastPage: 0, catalogError: null,
@@ -79,7 +81,7 @@
   const NETWORK = { getRetries: 2, getDelayMs: [1500, 4000], probeMs: 30000, requestTimeoutMs: 30000 };
   const MIN_BATCH = 1;
   const MAX_BATCH = 99999;
-  const MAX_BUNDLES_IN_CART = 40; // Keep the Fab cart small; check out before collecting more.
+  const MAX_BUNDLES_IN_CART = 400; // Keep the Fab cart small; check out before collecting more.
   const MAX_DISCOVERY_STALLS = 9;
   const API_DISCOVERY_AFTER_STALLS = 2;
   const API_DISCOVERY_PAGE_SIZE = 24; // Fab's currently observed upper bound per search page.
@@ -124,7 +126,7 @@
   // Checkpoints contain public listing IDs, progress and selected settings, never
   // credentials, CSRF values, CAPTCHA responses, session cookies or tokens.
   function validCheckpoint(raw) {
-    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7','2.7.8','2.7.9','2.8.0',VERSION].includes(raw.version) && raw.options &&
+    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7','2.7.8','2.7.9','2.8.0','2.8.1','2.9.0',VERSION].includes(raw.version) && raw.options &&
       Number.isInteger(raw.options.limit) && raw.options.limit >= MIN_BATCH &&
       raw.options.limit <= MAX_BATCH && Array.isArray(raw.queue) &&
       Array.isArray(raw.completed) && raw.stats &&
@@ -372,7 +374,7 @@
   // auto-submit one of those again merely because its card looks unclaimed.
   const BUNDLE_NEVER_REPOST = new Set([
     'checkout_pending', 'checkout_uncertain', 'uncertain', 'cart_uncertain',
-    'listing_pending', 'carted'
+    'listing_pending', 'carted', 'cart_pending'
   ]);
   function eligibility(item, options={}, completed=new Set()) {
     const key=item.kind==='bundle' ? `bundle:${item.id}` : item.id;
@@ -388,7 +390,7 @@
       if(['verified','already','accepted'].includes(previous))
         return {eligible:true,previous,reason:'recheck recorded Bundle ownership before any checkout'};
     } else if(['accepted','already','verified','carted','uncertain','cart_uncertain',
-                'listing_pending','checkout_pending','checkout_uncertain'].includes(previous)) {
+                'listing_pending','checkout_pending','checkout_uncertain','cart_pending'].includes(previous)) {
       return {eligible:false,previous,reason:'existing Listing claim/pending submission'};
     }
     if(previous==='skipped' && !options.retrySkipped)
@@ -830,8 +832,8 @@
     return 'accepted';
   }
 
-  // Legacy optional cart helpers remain for manual review. Batch processing below
-  // now uses the official zero-price Checkout UI and verifies ownership.
+  // v2.9: verified zero-value cart staging; checkout is a SEPARATE official step.
+  // Stage only items whose exact cart line and zero price are confirmed.
   // No CAPTCHA bypass, no paid orders and no automatic retry of a submitted checkout.
   class BundleReviewError extends Error {
     constructor(message) { super(message); this.name = 'BundleReviewError'; }
@@ -912,6 +914,9 @@
   async function addBundleLicenseToCart(item, choice) {
     const token = csrf();
     if (!token) { triggerStop(); throw new Error('Fab CSRF cookie missing'); }
+    // Write-ahead record: an interrupted cart POST cannot be blindly repeated.
+    record(item, 'cart_pending', 'Cart POST about to be sent; inspect official cart before retrying', choice.tier);
+    checkpointStep(item, 'cart_pending', {tier:choice.tier});
     const response = await request('/i/cart/items', {
       method: 'POST', body: JSON.stringify({ listingLicense: choice.licenseId }),
       headers: { 'Accept':'application/json', 'Content-Type':'application/json',
@@ -951,11 +956,15 @@
     } catch (e) {
       // The cart POST might have succeeded. Never issue another POST blindly.
       triggerStop();
-      throw new UnknownPostResultError('Bundle cart POST was sent, but the final cart state is uncertain. ' +
+      throw new UnknownPostResultError('Cart POST was sent, but the final cart state is uncertain. ' +
         'Review the Fab cart manually before another attempt: ' + (e.message || e));
     }
   }
   async function processBundle(item, opt) {
+    if (searchBundleCardSaved(item)) {
+      state.already++;record(item,'verified','Official Bundle search card already shows saved');
+      return 'already';
+    }
     const bundle = await bundleData(item.id);
     const choices = bundleLicenseOptions(bundle, opt.tier);
     if (!choices.length) {
@@ -981,9 +990,10 @@
       const result = await addBundleLicenseToCart(item, choice);
       if (result === 'carted') {
         state.bundlesCarted++;
+        state.cartStaged++;
         record(item, 'carted', 'Confirmed zero in Fab cart; checkout not completed', choice.tier);
-        log('BUNDLE ADDED TO CART (not yet acquired):', item.name, `[${choice.tier}]`,
-          'Open Fab cart and finish the order manually.');
+        log('BUNDLE STAGED IN ZERO-PRICE CART (not acquired):', item.name, `[${choice.tier}]`,
+          'Finish the official cart checkout separately; this is not a successful claim.');
         return 'carted';
       }
     }
@@ -992,6 +1002,45 @@
     warn('Bundle skipped: cart price was not free:', item.name);
     return 'skipped';
   }
+  async function processListingCart(item, opt) {
+    // Do not infer listing-license IDs from offer IDs. Both must be explicitly
+    // supplied by Fab and refer to the same free tier.
+    const page=await request(item.url, {headers:{Accept:'text/html'}});
+    const html=await page.text();
+    const listing=listingData(html,item.id);
+    const offersResponse=await request(`/i/listings/${item.id}/prices-infos`,
+      {headers:{Accept:'application/json'}});
+    const prices=await offersResponse.json();
+    const chosen=selectStandardOffer(prices, Array.isArray(listing.licenses)?listing.licenses:[],
+      opt.tier,opt.fallbackToPersonal);
+    if(!chosen.offer) {
+      // CC-BY and listings with unknown metadata remain on the proven direct path.
+      trace('info','cart-listing-direct-fallback',item,'No unambiguous free standard cart license');
+      return processItem(item,opt);
+    }
+    if(opt.dryRun) {state.dryRuns++;return 'dryRun';}
+    const matches=(listing.licenses||[]).filter(l=>l.offerId===chosen.offer.offerId &&
+      typeof l.listingLicenseId==='string' && l.listingLicenseId.length>0);
+    if(matches.length!==1) {
+      trace('info','cart-listing-direct-fallback',item,'Listing cart-license ID missing or ambiguous');
+      return processItem(item,opt);
+    }
+    if(await ownershipState(item.id)) {
+      state.already++;record(item,'already','Ownership endpoint confirms acquired',chosen.tier);
+      return 'already';
+    }
+    await ensureCartScope();
+    const result=await addBundleLicenseToCart(item,{tier:chosen.tier,licenseId:matches[0].listingLicenseId});
+    if(result==='carted') {
+      record(item,'carted','Zero-price cart line verified; checkout NOT submitted',chosen.tier);
+      state.cartStaged++;
+      log('LISTING STAGED IN FREE CART:',item.name,'(not acquired)');
+      return 'carted';
+    }
+    // A charged line was removed. Fall back to the existing direct-free flow.
+    return processItem(item,opt);
+  }
+
   // v2.7: Unified search-page batch runner. A single reusable Fab window is opened
   // synchronously by the panel's Claim batch click. If popups are blocked, use a
   // visible same-origin iframe. No hand-written checkout API or CAPTCHA bypass.
@@ -1786,13 +1835,12 @@
         }
         if (!certain) break;
       }
-      if (certain && owned === childIds.length) {
-        const item = {id, name:recordInfo.name, kind:'bundle'};
-        record(item, 'verified', `All ${childIds.length} member listings owned after checkout`, recordInfo.tier);
-        state.bundlesVerified++;
-        confirmed++;
-        log('BUNDLE VERIFIED IN LIBRARY:', recordInfo.name, `(${owned} members)`);
-      } else { incomplete++; warn('Bundle not fully verified; checkout may still be pending:', recordInfo.name, `${owned}/${childIds.length}`); }
+      // Owning 7/7 children before checkout is NOT evidence of Bundle purchase.
+      // Report entitlement visibility but keep carted until Fab shows explicit
+      // bundle-level acquisition/order confirmation.
+      incomplete++;
+      warn('Bundle cart checkout requires independent order confirmation; child ownership alone is insufficient:',
+        recordInfo.name, `${owned}/${childIds.length}`, certain?'complete child visibility':'incomplete child visibility');
     }
     refreshPanel();
     return {confirmed, incomplete, pendingBefore:pending.length};
@@ -2019,6 +2067,7 @@
       'target-reached':'Reached the configured batch limit',
       'load-stalled':'More assets could not be loaded; batch INCOMPLETE, checkpoint saved',
       'page-exhausted':'No more eligible assets are visible; batch INCOMPLETE',
+      'cart-ready':'Free cart batch staged; official checkout is still required',
       'stopped':'Task stopped (manual stop or safety check)',
       'ended':'Batch ended',
       'history-import':'History file imported (new records added; existing records preserved)'
@@ -2046,7 +2095,7 @@
         `Imported: ${result.inspected} new items. Retained: ${result.already} existing items. Invalid: ${result.skipped} ignored. No purchases submitted.` : [
         finishReasonText(result.finishReason),
         `Checked: ${result.inspected} / ${result.limit}`,
-        `Listing accepted: ${result.accepted}; Bundle verified: ${result.verified}`,
+        `Listing accepted: ${result.accepted}; Bundle verified: ${result.verified}; Cart staged (NOT owned): ${result.carted||0}`,
         `Already: ${result.already}; Skipped: ${result.skipped}; Failed: ${result.failed}; Uncertain: ${result.uncertain}`,
         result.finishReason==='load-stalled' ? 'Fab returned no further cards after repeated scrolling. Resume saved batch later; previous accepted items will NOT be resubmitted.' :
           result.finishReason==='page-exhausted' ? 'Enable Auto-scroll, or open more results and resume the saved batch.' :
@@ -2054,6 +2103,13 @@
       ].join('\n');
       const actions=document.createElement('div');
       actions.style.cssText='display:flex;justify-content:flex-end;margin-top:18px';
+      if(result.carted>0) {
+        const cartLink=document.createElement('button');cartLink.type='button';
+        cartLink.textContent='Review FREE cart checkout';
+        cartLink.style.cssText='background:#167f56;color:white;border:0;border-radius:6px;padding:9px 16px;margin-right:8px;cursor:pointer';
+        cartLink.addEventListener('click',()=>{layer.remove();openCart().catch(e=>console.error(PREFIX,e));});
+        actions.appendChild(cartLink);
+      }
       const dismiss=document.createElement('button');
       dismiss.type='button';dismiss.textContent='OK — Close';
       dismiss.style.cssText='background:#2b9bcb;color:white;border:0;border-radius:6px;padding:9px 16px;cursor:pointer';
@@ -2184,8 +2240,12 @@
   }
   async function start({ limit = 1, delayMs = 3000, autoScroll = false,
     tier = 'professional', fallbackToPersonal = true,
-    dryRun = false, retrySkipped = true, retryFailed = true, retryOnlyFailed = false, includeBundles = true, onlyBundles = false, resumeCheckpoint = false } = {}) {
+    dryRun = false, retrySkipped = true, retryFailed = true, retryOnlyFailed = false, includeBundles = true, onlyBundles = false, resumeCheckpoint = false,
+    mode = 'direct', cartBatchSize = 25, directConcurrency = 4 } = {}) {
     if (state.running) return warn('A task is already running.');
+    if(!['direct','cart','hybrid'].includes(mode)) throw Error('mode must be direct, cart, or hybrid');
+    if(!Number.isInteger(cartBatchSize)||cartBatchSize<1||cartBatchSize>400) throw Error('cartBatchSize must be 1–400');
+    if (!Number.isInteger(directConcurrency) || directConcurrency < 1 || directConcurrency > 8) throw Error('directConcurrency must be 1–8');
     if (!Number.isInteger(limit) || limit < MIN_BATCH || limit > MAX_BATCH)
       throw Error(`limit must be an integer between ${MIN_BATCH} and ${MAX_BATCH}`);
     if (!Number.isInteger(delayMs) || delayMs < 1500)
@@ -2210,10 +2270,10 @@
     if (!resumeCheckpoint) processedThisSession.clear();
     // The Claim batch click itself authorizes this batch. No browser confirm dialogs.
     // Open a reusable Bundle runner synchronously, while the click gesture is active.
-    if (includeBundles && !dryRun && !MOBILE) prepareBundleRunner();
+    if (includeBundles && mode==='direct' && !dryRun && !MOBILE) prepareBundleRunner();
     Object.assign(state, { running: true, paused: false, stop: false, lastError: null,
       connection: 'online', nextCheckAt: null, pendingNetworkResource: null,
-      batchLimit: limit, batchInspected: 0 });
+      batchLimit: limit, batchInspected: 0, claimMode:mode, cartBatchSize, cartStaged:0, directConcurrency });
     refreshPanel();
     const defaults = { inspected:0, accepted:0, already:0, skipped:0, failed:0,
       uncertain:0, dryRuns:0, verified:0, carted:0, bundleReview:0 };
@@ -2245,7 +2305,7 @@
     }
     if (!dryRun) {
       checkpoint = restored || {version:VERSION,options:{limit,delayMs,autoScroll,tier,
-        fallbackToPersonal,retrySkipped,retryFailed,retryOnlyFailed,includeBundles,onlyBundles},
+        fallbackToPersonal,retrySkipped,retryFailed,retryOnlyFailed,includeBundles,onlyBundles,mode,cartBatchSize,directConcurrency},
         queue:[],completed:[],current:null,stats:{...stats},createdAt:new Date().toISOString()};
       if (restored) {
         for (const item of restored.queue) {
@@ -2292,8 +2352,9 @@
     let finishReason = null;
     let blockBundles = false;
     let lastUncertainBundle = null;
+    let cartFull = false;
     try {
-      while (!state.stop && stats.inspected < limit) {
+      while (!state.stop && !cartFull && stats.inspected < limit) {
         await waitIfPaused();
         if (state.stop) break;
         collect();
@@ -2349,10 +2410,21 @@
           refreshPanel();
           continue;
         }
-        for (const item of todo) {
-          if (state.stop || stats.inspected >= limit) break;
+        // A batch of independent Listing POSTs can run in parallel. Bundles remain
+        // strictly sequential; never overlap official checkout windows/orders.
+        // Every Listing still persists its own write-ahead history marker before POST.
+        for (let next=0; next<todo.length;) {
+          const first=todo[next];
+          const width=mode==='direct' && first.kind!=='bundle' ? directConcurrency : 1;
+          const group=[];
+          while (next<todo.length && group.length<width &&
+                 (group.length===0 || (todo[next].kind!=='bundle' && first.kind!=='bundle'))) {
+            group.push(todo[next++]);
+          }
+          await Promise.all(group.map(async (item) => {
+          if (state.stop || stats.inspected >= limit) return;
           await waitIfPaused();
-          if (state.stop) break;
+          if (state.stop) return;
           const itemKey = item.kind === 'bundle' ? `bundle:${item.id}` : item.id;
           runSeen.add(itemKey);
           if (!dryRun) processedThisSession.add(itemKey);
@@ -2362,21 +2434,29 @@
           state.batchInspected = stats.inspected;
           state.current = item.name;
           refreshPanel();
-          if(MOBILE && item.kind==='bundle' && !dryRun) {
+          if(MOBILE && mode==='direct' && item.kind==='bundle' && !dryRun) {
             try {
               mobileHandoffToBundle(item,stats);
               mobileHandoff=true;
-              break;
+              return;
             } catch(e) {
               state.lastError=String(e.message||e);state.stop=true;
               console.error(PREFIX,'Android same-tab handoff failed:',e);
-              break;
+              return;
             }
           }
           try {
+            const beginItem=Date.now();
             const result = item.kind === 'bundle'
-              ? await processBundleCheckout(item, {tier, fallbackToPersonal, dryRun})
-              : await processItem(item, { tier, fallbackToPersonal, dryRun });
+              ? mode==='direct'
+                ? await processBundleCheckout(item, {tier, fallbackToPersonal, dryRun})
+                : await processBundle(item, {tier, fallbackToPersonal, dryRun})
+              : mode==='cart'
+                ? await processListingCart(item, {tier, fallbackToPersonal, dryRun})
+                : await processItem(item, { tier, fallbackToPersonal, dryRun });
+            const elapsed=Date.now()-beginItem;
+            if(result==='carted'){state.metrics.cartMs+=elapsed;state.metrics.cartCount++;}
+            else if(item.kind==='listing'){state.metrics.listingMs+=elapsed;state.metrics.listingCount++;}
             if (result === 'accepted') stats.accepted++;
             else if (result === 'already') stats.already++;
             else if (result === 'skipped') stats.skipped++;
@@ -2388,14 +2468,19 @@
             if (e instanceof StoppedError || (state.stop && e?.name === 'AbortError')) {
               if(!dryRun && history[itemKey]?.result==='checkout_pending')
                 trace('warning','stopped-with-pending-submit',item,'Never auto-resubmit after restart');
-              break;
+              return;
             }
             state.lastError = String(e?.message || e);
             if (e instanceof UnknownPostResultError) {
               stats.uncertain++; state.uncertain++;
-              if (!dryRun) record(item, item.kind === 'bundle' ? 'checkout_uncertain' : 'uncertain', state.lastError);
+              if (!dryRun) record(item, history[itemKey]?.result==='cart_pending' ? 'cart_uncertain' :
+                item.kind === 'bundle' ? 'checkout_uncertain' : 'uncertain', state.lastError);
               if(item.kind==='bundle') {lastUncertainBundle=item;triggerStop();}
               console.error(PREFIX, 'POST outcome UNCERTAIN; check your Fab cart/library before retrying:', item.name);
+            } else if (history[itemKey]?.result==='cart_pending') {
+              stats.uncertain++;state.uncertain++;triggerStop();
+              if(!dryRun)record(item,'cart_uncertain','Cart POST may have succeeded; check Fab cart before retrying: '+state.lastError);
+              trace('error','cart-post-uncertain',item,state.lastError);
             } else if (item.kind==='listing' && history[itemKey]?.result==='listing_pending') {
               stats.uncertain++;state.uncertain++;triggerStop();
               if(!dryRun) record(item,'uncertain','Listing POST may have been sent; do not automatically retry: '+state.lastError);
@@ -2425,7 +2510,17 @@
           }
           state.activeBundleItem=null;
           refreshPanel();
-          if (!state.stop) await responsiveWait(delayMs);
+          if(mode!=='direct' && stats.carted>=cartBatchSize) {
+            cartFull=true;finishReason='cart-ready';
+            warn(`Cart has ${stats.carted} confirmed FREE staged item(s). Official checkout required; batch paused before further items.`);
+            return;
+          }
+          // Sequential Bundle/cart flows retain the original delay. Parallel
+          // Listings use a short pause between *groups*, not one per Listing.
+          if (!state.stop && group.length===1) await responsiveWait(delayMs);
+          }));
+          if (state.stop || mobileHandoff || cartFull) break;
+          if (group.length>1) await responsiveWait(Math.min(1000,Math.max(300,delayMs/3)));
         }
         if(mobileHandoff) break;
       }
@@ -2444,19 +2539,19 @@
         state.connection = state.stop ? 'stopped' : state.connection;
         state.nextCheckAt = null;
       }
-      finishReason = state.stop ? 'stopped' : stats.inspected>=limit ? 'target-reached' :
+      finishReason = state.stop ? 'stopped' : cartFull ? 'cart-ready' : stats.inspected>=limit ? 'target-reached' :
         (finishReason || 'ended');
       const completedTarget = finishReason === 'target-reached';
       state.lastRun = { ...stats, limit, stopped: state.stop, finishReason, completedTarget,
         at: new Date().toISOString() };
       if(!dryRun && checkpoint){
         checkpoint.stats={...stats};
-        if(completedTarget && !state.stop && !stats.uncertain && !stats.bundleReview) clearCheckpoint();
+        if(completedTarget && !state.stop && !stats.uncertain && !stats.bundleReview && !stats.carted) clearCheckpoint();
         else saveCheckpoint(); // Preserve remaining work after lazy-loader stall.
       }
       refreshPanel();
       log('Finished:', state.lastRun, 'Total status:', status());
-      if(includeBundles && !dryRun) {
+      if(includeBundles && mode==='direct' && !dryRun) {
         // The official saved marker can appear just AFTER a slow / CAPTCHA-
         // delayed checkout. Keep observing this single, previously submitted
         // Bundle read-only; close its popup ONLY after verified, never on guess.
@@ -2469,6 +2564,7 @@
           finishRunner();
         }
       }
+      if(stats.carted) warn(`Cart staged ${stats.carted} FREE item(s); NOT purchased. Open /cart and review official checkout. Resume only after verifying completion.`);
       if (stats.verified) log(`${stats.verified} Bundle(s) verified as acquired in My Library.`);
       else if (seenBundles.size && !includeBundles) warn(`${seenBundles.size} Bundle(s) observed but disabled for this batch.`);
       showFinishNotice(state.lastRun);
@@ -2522,7 +2618,7 @@
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)],
       { type: 'application/json' }));
     const a = document.createElement('a');
-    a.href = url; a.download = 'fab-collector-v2.8.1-history.json'; a.click();
+    a.href = url; a.download = 'fab-collector-v2.9.0-history.json'; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
   function validateImportedHistory(payload) {
@@ -2583,9 +2679,17 @@
     const url = URL.createObjectURL(new Blob([csv], { type:'text/csv;charset=utf-8' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'fab-collector-v2.8.0-history.csv';
+    a.download = 'fab-collector-v2.9.0-history.csv';
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+  function performanceReport() {
+    const m=state.metrics;
+    const info={mode:state.claimMode,cartStaged:state.cartStaged,cartStatus:state.cartStatus,
+      listingCount:m.listingCount,listingAverageMs:m.listingCount?Math.round(m.listingMs/m.listingCount):null,
+      cartCount:m.cartCount,cartAverageMs:m.cartCount?Math.round(m.cartMs/m.cartCount):null,
+      checkoutUiMs:m.checkoutUiMs};
+    console.table(info);return info;
   }
   function resetSession() {
     if (state.running) throw Error('Stop the current task first.');
@@ -2651,7 +2755,9 @@
       const n = collectBundles().length;
       bundleNotice.textContent = n ? `📦 ${n} Bundle(s) visible · verified ${state.bundlesVerified} · runner ${state.bundleRunner}` : '';
     }
-    if (cartNotice) cartNotice.textContent = `Bundle auto-checkout: only explicit zero-total + matching free license; uncertain results are NOT counted as claimed.`;
+    if (cartNotice) cartNotice.textContent = state.claimMode==='direct'
+      ? 'Direct: existing Listing API + official Bundle Checkout.'
+      : `${state.claimMode.toUpperCase()}: ${state.cartStaged} zero-price items staged (NOT owned). Check out at Fab /cart; no auto-cart order submission.`;
     if(captchaNotice) {
       captchaNotice.hidden=!state.captchaWaiting;
       captchaNotice.textContent=state.captchaWaiting
@@ -2767,7 +2873,24 @@
     const includeBundles = document.createElement('input');
     includeBundles.type = 'checkbox'; includeBundles.checked = true; includeBundles.dataset.fabIncludeBundles = '';
     bundleLabel.append(includeBundles, document.createTextNode('Auto-claim verified FREE Bundles'));
-    settings.append(countLabel,scrollLabel,bundleLabel);
+    const modeLabel=document.createElement('label');
+    modeLabel.textContent='Claim mode ';
+    const modeSelect=document.createElement('select');modeSelect.dataset.fabMode='';
+    for(const [value,title] of [['direct','Direct'],['cart','Cart'],['hybrid','Hybrid']]) {
+      const option=document.createElement('option');option.value=value;option.textContent=title;modeSelect.appendChild(option);
+    }
+    modeSelect.value='direct';modeSelect.style.cssText='background:#29384b;color:#fff;padding:5px;border-radius:5px';
+    modeLabel.appendChild(modeSelect);
+    const concurrencyLabel=document.createElement('label');concurrencyLabel.textContent='Parallel direct listings ';
+    const concurrencyInput=document.createElement('input');concurrencyInput.type='number';concurrencyInput.value='4';
+    concurrencyInput.min='1';concurrencyInput.max='8';concurrencyInput.step='1';
+    concurrencyInput.style.cssText='width:54px;background:#29384b;color:#fff;border-radius:5px;padding:5px';
+    concurrencyLabel.appendChild(concurrencyInput);
+    const cartSizeLabel=document.createElement('label');cartSizeLabel.textContent='Cart batch ';
+    const cartSize=document.createElement('input');cartSize.type='number';cartSize.value='25';cartSize.min='1';cartSize.max='400';
+    cartSize.style.cssText='width:54px;background:#29384b;color:#fff;border-radius:5px;padding:5px';
+    cartSizeLabel.appendChild(cartSize);
+    settings.append(countLabel,scrollLabel,bundleLabel,modeLabel,concurrencyLabel,cartSizeLabel);
     const limitError = document.createElement('div');
     limitError.dataset.fabLimitError = '';
     limitError.style.cssText = 'font-size:11px;color:#c5d0df;margin:-4px 0 9px';
@@ -2792,7 +2915,7 @@
       return start({
         limit, autoScroll: auto.checked, includeBundles: includeBundles.checked,
         tier: 'professional', fallbackToPersonal: true, retrySkipped: true,
-        retryFailed: true, delayMs: 3000
+        retryFailed: true, delayMs: 3000, mode:modeSelect.value, cartBatchSize:Number(cartSize.value), directConcurrency:Number(concurrencyInput.value)
       });
     }, true);
     batchButton.dataset.fabStart = '';
@@ -2800,6 +2923,7 @@
     add('Bundles',bundleReport);
     add('Test Bundle ×1',() => start({limit:1,onlyBundles:true,includeBundles:true}));
     add('Check cart',cartStatus);
+    add('Performance report',performanceReport);
     add('Review existing cart',openCart);
     add('Verify cart Bundles',verifyBundleCheckout);
     add('Claim current FREE Bundle',() => claimCurrentFreeBundle());
@@ -2837,7 +2961,7 @@
     if(MOBILE) {
       if(!mobileQuickToggle) {
         mobileQuickToggle=document.createElement('button');
-        mobileQuickToggle.type='button';mobileQuickToggle.textContent='📦 Fab 2.8';
+        mobileQuickToggle.type='button';mobileQuickToggle.textContent='📦 Fab 2.9';
         mobileQuickToggle.style.cssText='position:fixed;bottom:8px;right:8px;z-index:2147483646;background:#167f56;color:white;border:1px solid white;border-radius:99px;padding:10px 16px;font:700 14px system-ui;min-height:44px;box-shadow:0 3px 12px #0008';
         mobileQuickToggle.onclick=()=>{panel.hidden=!panel.hidden;if(!panel.hidden)refreshPanel();};
         document.body.appendChild(mobileQuickToggle);
@@ -2938,7 +3062,7 @@
   function hidePanel() { if (panel) panel.hidden = true; }
   window.fabCollector = {
     version: VERSION, preview, start, status, report, specialReport, bundleReport, bundleAudit, approveBundleRetry,
-    cartStatus, openCart, verifyBundleCheckout, claimCurrentFreeBundle,
+    cartStatus, openCart, verifyBundleCheckout, claimCurrentFreeBundle, performanceReport,
     exportHistory, exportCsv, importHistoryJson, downloadDiagnostics, eventLog, savedBatch, resumeSavedBatch, discardSavedCheckpoint,
     history: () => ({...history}), diagnostics: () => [...diagnostics.values()],
     resetSession, clearSkipped, retryNow, retryFailedFromPage, showPanel, hidePanel,
