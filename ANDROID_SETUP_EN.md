@@ -1,6 +1,6 @@
-## Adaptive Direct rate limiting (v2.9.2)
+## v2.9.3 storage upgrade note
 
-For Android and desktop the default is **4** concurrent free Listing claims (adjustable 1–20). If Fab returns HTTP 429, the script honors the server cooldown, reduces effective concurrency, and performs at most one guarded replay of an explicitly rejected POST after checking current ownership. Ambiguous submission outcomes are not retried. A second 429 stops the batch with a preserved checkpoint; return to the same search URL and tap **Resume saved batch** later. On Android keep Firefox in the foreground during a cooldown: the operating system may suspend the tab. Do not treat `accepted` as independent My Library verification.
+Android Firefox + Tampermonkey now uses the same IndexedDB history database as desktop. Export your old JSON history before updating. On first run, confirm `fabCollector.storageStatus().engine` is `IndexedDB`; confirm your history count and saved checkpoint before resuming. The legacy localStorage claim-history key is removed only after the IndexedDB migration readback succeeds. Keep the browser foregrounded during migration and batch runs.
 
 # Fab Batch Collector v2.9.0: Android Tablet Setup Guide
 
@@ -68,4 +68,4 @@ The experimental cart mode may behave differently on Android due to mobile navig
 
 ### Parallel Direct mode (v2.9.1)
 
-In the panel set **Parallel direct listings** (1–20, default 4). Listings may be submitted in overlapping groups; Bundle checkout remains sequential, and the script retains per-item history and checkpoint safeguards. Avoid background tab suspension during long Android batches.
+In the panel set **Parallel direct listings** (1–8, default 4). Listings may be submitted in overlapping groups; Bundle checkout remains sequential, and the script retains per-item history and checkpoint safeguards. Avoid background tab suspension during long Android batches.

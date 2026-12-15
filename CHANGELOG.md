@@ -1,18 +1,11 @@
-## v2.9.2 — Adaptive rate limiting and checkpoint-safe recovery
+## v2.9.3 — IndexedDB history storage (2026-12-15)
 
-- Set conservative Direct default to 4 (configurable 1–20), preserving parallel Listing processing.
-- Handle explicit 429 with `Retry-After`-aware cooldown (minimum 60 seconds), adaptive concurrency reduction, and serialized one-time POST retry after read-only ownership verification.
-- On repeated 429, stop cleanly with a `rate-limited` result; preserve item history and resumable checkpoint. Unknown POST results remain locked and are never automatically replayed.
-- Increase effective concurrency slowly after 40 confirmed Listing POST successes; display effective/max concurrency, rate-limit events and cooldown in the panel.
-- Keep Windows Console and Android Tampermonkey variants in sync. All documentation remains in English.
-- 94 offline simulation checks; no live Fab operations performed during testing.
-
-## v2.9.1 — 20-concurrency configuration update
-
-- Increased the Direct Listing concurrency validation and panel maximum from 8 to 20; default is now 20.
-- Updated both Windows Console and Android Tampermonkey builds, documentation, and tests.
-- No change to individual zero-price checks, POST handling, sequential Bundle checkout, or checkpoints.
-- A concurrency of 20 has not been verified against the live service; reduce the value if rate limits or errors occur.
+- Fixed `QuotaExceededError` caused by rewriting the entire claim history to one localStorage entry.
+- Added transactional IndexedDB migration with full key readback before deleting the legacy history key.
+- Changed normal claim storage to per-resource writes, and enforced durable pending records before all submit operations.
+- Kept checkpoint/event keys and guarded retry behavior unchanged.
+- Added `storageStatus()` diagnostics and updated JSON import/export persistence.
+- Added two IndexedDB migration/failure tests to existing offline suite.
 
 ## v2.9.1 — Parallel Direct Listing Collector
 

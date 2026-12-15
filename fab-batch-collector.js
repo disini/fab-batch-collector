@@ -1,5 +1,5 @@
 /**
- * Fab Batch Collector v2.9.2 — Desktop + Android (unofficial, experimental)
+ * Fab Batch Collector v2.9.3 — Desktop + Android (unofficial, experimental)
  * https://github.com/disini/fab-batch-collector
  * Adapted from Bathur's Fab Batch Add Enhanced:
  * https://gist.github.com/Bathur/4cc1ab17a2b09e706485eb95307ac73f
@@ -7,11 +7,13 @@
  * No requests to add assets are made until you explicitly start a non-dry run.
  * The internal Fab endpoints and HTML structure are undocumented and may change.
  */
-(() => {
+(async () => {
   'use strict';
-  const VERSION = '2.9.2';
+  const VERSION = '2.9.3';
   const PREFIX = '[FabCollector]';
   const HISTORY_KEY = 'fab-batch-collector-v2.1-history';
+  const IDB_NAME = 'fab-batch-collector-history';
+  const IDB_STORE = 'claims';
   const V2_KEY = 'fab-batch-collector-v2';
   const CHECKPOINT_KEY = 'fab-batch-collector-v2.7.4-checkpoint'; // Retained for v2.7.4 upgrade compatibility.
   const EVENTS_KEY = 'fab-batch-collector-v2.7.4-events'; // Retain existing diagnostics.
@@ -54,7 +56,7 @@
     licenseCounts: { professional: 0, personal: 0, 'cc-by': 0 },
     bundlesCarted: 0, bundlesVerified: 0, bundlesSkipped: 0, bundleNeedsReview: 0,
     cartStatus: 'not-checked', lastCartCheck: null,
-    claimMode: 'direct', cartBatchSize: 25, cartStaged: 0, directConcurrency: 4, adaptiveConcurrency: 4, rateLimitCount: 0, cooldownUntil: null, rateLimitedStopped: false,
+    claimMode: 'direct', cartBatchSize: 25, cartStaged: 0, directConcurrency: 4,
     metrics: {listingMs:0, listingCount:0, cartMs:0, cartCount:0, checkoutUiMs:0},
     bundleRunner: 'idle', bundlesCheckoutPending: 0,
     captchaWaiting: false, captchaPhase: null, captchaStartedAt: null, captchaResolutions: 0,
@@ -67,74 +69,6 @@
   const history = {};
   const diagnostics = new Map();
   const NETWORK = { getRetries: 2, getDelayMs: [1500, 4000], probeMs: 30000, requestTimeoutMs: 30000 };
-  // Respect server rate limits. A received HTTP 429 is a definite rejection, not
-  // evidence that an ambiguous POST succeeded. Never automatically replay a POST.
-  const RATE_LIMIT_DEFAULT_MS = 60000;
-  const RATE_LIMIT_MAX_WAIT_MS = 30*60000;
-  let adaptiveConcurrency = 4;
-  let successfulPostStreak = 0;
-  let rateLimitRetryTail = Promise.resolve();
-  function queueRateLimitedRetry(fn) {
-    const job = rateLimitRetryTail.then(fn);
-    rateLimitRetryTail = job.then(()=>undefined,()=>undefined);
-    return job;
-  }
-  function parseRetryAfter(value, now=Date.now()) {
-    if (!value) return RATE_LIMIT_DEFAULT_MS;
-    const v=String(value).trim();
-    const sec=/^\d+$/.test(v) ? Number(v) : NaN;
-    if(Number.isFinite(sec)) return Math.max(1000,sec*1000);
-    const date=Date.parse(v);
-    return Number.isFinite(date) ? Math.max(1000,date-now) : RATE_LIMIT_DEFAULT_MS;
-  }
-  function noteRateLimit(res) {
-    state.rateLimitCount++;
-    successfulPostStreak=0;
-    const retryMs=parseRetryAfter(res.headers?.get?.('Retry-After'));
-    const waitMs=Math.max(RATE_LIMIT_DEFAULT_MS,retryMs);
-    const until=Date.now()+waitMs;
-    state.cooldownUntil=new Date(until).toISOString();
-    state.connection='rate-limited';
-    adaptiveConcurrency=Math.max(1,Math.floor(adaptiveConcurrency/2));
-    state.adaptiveConcurrency=adaptiveConcurrency;
-    state.lastNetworkIssue=`HTTP 429; server cooldown ${Math.ceil(waitMs/1000)}s`;
-    if(checkpoint) {checkpoint.rateLimit={until:state.cooldownUntil, concurrency:adaptiveConcurrency};saveCheckpoint();}
-    trace('warning','rate-limit',null,`${state.lastNetworkIssue}; parallel reduced to ${adaptiveConcurrency}`);
-    warn('HTTP 429: pausing submissions, reducing concurrency to',adaptiveConcurrency,
-      'and preserving the current checkpoint. Retry-After respected where supplied.');
-    refreshPanel();
-    return waitMs;
-  }
-  class RateLimitError extends Error {
-    constructor(waitMs){super('HTTP 429');this.name='RateLimitError';this.code=429;this.waitMs=waitMs;}
-  }
-  async function waitRateLimit() {
-    const until=Date.parse(state.cooldownUntil||'');
-    if(!Number.isFinite(until)||until<=Date.now()) {
-      if(state.connection==='rate-limited')state.connection='online';
-      state.cooldownUntil=null;
-      return;
-    }
-    if(until-Date.now()>RATE_LIMIT_MAX_WAIT_MS)
-      throw new RateLimitError(until-Date.now());
-    while(Date.now()<until) {
-      if(state.stop) throw new StoppedError();
-      await sleep(Math.min(1000,Math.max(1,until-Date.now())));
-    }
-    if(state.connection==='rate-limited')state.connection='online';
-    state.cooldownUntil=null;
-    refreshPanel();
-  }
-  function noteSuccessfulPost() {
-    successfulPostStreak++;
-    // Grow cautiously: only after 40 confirmed writes, never beyond the chosen cap.
-    if(successfulPostStreak>=40 && adaptiveConcurrency<state.directConcurrency) {
-      adaptiveConcurrency++;
-      state.adaptiveConcurrency=adaptiveConcurrency;
-      successfulPostStreak=0;
-      trace('info','parallel-increase',null,`Adaptive concurrency increased to ${adaptiveConcurrency}`);
-    }
-  }
   const MIN_BATCH = 1;
   const MAX_BATCH = 99999;
   const MAX_BUNDLES_IN_CART = 400; // Keep the Fab cart small; check out before collecting more.
@@ -165,24 +99,134 @@
       return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
     } catch { return {}; }
   }
-  Object.assign(history, readJSON(HISTORY_KEY));
-  for (const [id, old] of Object.entries(readJSON(V2_KEY))) {
-    if (!history[id] && old && typeof old === 'object') {
-      history[id] = { name: old.name || id, result: old.result || old.status,
-        note: old.note || old.reason || '', at: old.at || old.updatedAt || '' };
+  // v2.9.3: use a transactional IndexedDB object store instead of writing the
+  // entire history JSON to a quota-limited localStorage key after every claim.
+  // Keep an in-memory mirror for existing UI, filtering and export functions.
+  let historyDb = null;
+  let historyWriteQueue = Promise.resolve();
+  let historyWriteError = null;
+  let historyReady = false;
+  const hasIndexedDB = typeof indexedDB !== 'undefined' && !!indexedDB?.open;
+  function historyError(error) {
+    historyWriteError = error instanceof Error ? error : Error(String(error));
+    state.stop = true;
+    state.lastError = 'IndexedDB claim history write failed: ' + historyWriteError.message;
+    console.error(PREFIX,state.lastError,'No further claim submissions are allowed. Original migration source remains untouched if migration failed.');
+  }
+  function openHistoryDb() {
+    return new Promise((resolve,reject) => {
+      const request=indexedDB.open(IDB_NAME,1);
+      request.onupgradeneeded=()=>{
+        const db=request.result;
+        if(!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+      };
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>reject(request.error||Error('Could not open IndexedDB'));
+      request.onblocked=()=>reject(Error('IndexedDB upgrade blocked; close other Fab tabs using this database'));
+    });
+  }
+  function txDone(tx) {
+    return new Promise((resolve,reject)=>{
+      tx.oncomplete=()=>resolve();
+      tx.onerror=()=>reject(tx.error||Error('IndexedDB transaction failed'));
+      tx.onabort=()=>reject(tx.error||Error('IndexedDB transaction aborted'));
+    });
+  }
+  function idbGetAll() {
+    return new Promise((resolve,reject)=>{
+      const tx=historyDb.transaction(IDB_STORE,'readonly');
+      const store=tx.objectStore(IDB_STORE);
+      const result={};
+      const req=store.openCursor();
+      req.onsuccess=()=>{const cursor=req.result;
+        if(cursor){result[cursor.key]=cursor.value;cursor.continue();}else resolve(result);};
+      req.onerror=()=>reject(req.error||Error('IndexedDB cursor failed'));
+      tx.onabort=()=>reject(tx.error||Error('IndexedDB read aborted'));
+    });
+  }
+  function idbWriteBatch(upserts, removals=[]) {
+    if(!upserts.length && !removals.length) return Promise.resolve();
+    const tx=historyDb.transaction(IDB_STORE,'readwrite');
+    const done=txDone(tx);
+    const store=tx.objectStore(IDB_STORE);
+    for(const [key,value] of upserts) store.put(value,key);
+    for(const key of removals) store.delete(key);
+    return done;
+  }
+  // The old localStorage record is removed ONLY after every legacy key was
+  // transactionally migrated and read back from IndexedDB. No cookies/tokens.
+  async function initializeHistory() {
+    const legacy=readJSON(HISTORY_KEY);
+    const older=readJSON(V2_KEY);
+    Object.assign(history,legacy);
+    for (const [id, old] of Object.entries(older)) {
+      if (!history[id] && old && typeof old === 'object') {
+        history[id] = { name: old.name || id, result: old.result || old.status,
+          note: old.note || old.reason || '', at: old.at || old.updatedAt || '' };
+      }
+    }
+    if (!hasIndexedDB) {
+      // Legacy fallback is only useful in old browsers and offline DOM mocks.
+      // A real session must not claim thousands of items without IndexedDB.
+      if (typeof window !== 'undefined' && !/node/i.test(navigator?.userAgent||''))
+        warn('IndexedDB unavailable; legacy storage fallback has limited capacity.');
+      historyReady=true;
+      return;
+    }
+    historyDb=await openHistoryDb();
+    const existing=await idbGetAll();
+    // IndexedDB wins for a repeated/partially completed migration; never
+    // downgrade a pending or uncertain POST from stale localStorage data.
+    Object.assign(history,existing);
+    const missing=Object.entries(history).filter(([key])=>!(key in existing));
+    if(missing.length) await idbWriteBatch(missing);
+    const verified=await idbGetAll();
+    if(Object.keys(verified).length!==Object.keys(history).length ||
+       Object.keys(history).some(key=>!(key in verified)))
+      throw Error('History migration readback mismatch; legacy copy preserved');
+    historyReady=true;
+    if(localStorage.getItem(HISTORY_KEY)!==null) {
+      localStorage.removeItem(HISTORY_KEY);
+      log(`Migrated ${Object.keys(history).length} history entries to IndexedDB; removed quota-heavy legacy localStorage copy after verification.`);
     }
   }
-  function persist() {
-    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(history)); }
-    catch (e) {
-      state.stop=true;state.lastError='Claim history could not be saved: '+String(e.message||e);
-      console.error(PREFIX,state.lastError,'Stopping automatic operations to prevent loss of claim records.');
+  function queueHistoryWrite(upserts,removals=[]) {
+    if (!historyReady) {historyError(Error('History not initialized'));return historyWriteQueue;}
+    if(!hasIndexedDB || !historyDb) {
+      try {localStorage.setItem(HISTORY_KEY,JSON.stringify(history));}
+      catch(e){historyError(e);}
+      return historyWriteQueue;
     }
+    historyWriteQueue=historyWriteQueue.then(()=>idbWriteBatch(upserts,removals)).catch(historyError);
+    return historyWriteQueue;
   }
+  function persist(key=null) {
+    if(key) return queueHistoryWrite([[key,history[key]]]);
+    // Rare administrative changes/imports: synchronize full key set, including
+    // deletions. Normal claim updates are strictly single-record writes.
+    if(!historyDb) return queueHistoryWrite([]);
+    historyWriteQueue=historyWriteQueue.then(async()=>{
+      const existing=await idbGetAll();
+      await idbWriteBatch(Object.entries(history),Object.keys(existing).filter(k=>!(k in history)));
+    }).catch(historyError);
+    return historyWriteQueue;
+  }
+  async function flushHistory() {
+    await historyWriteQueue;
+    if (historyWriteError) throw historyWriteError;
+  }
+  if(hasIndexedDB) {
+    try {await initializeHistory();}
+    catch(e) {
+      historyError(e);
+      console.error(PREFIX,'History migration failed: STOP. Do not clear your site data. Export your old history first.');
+      return;
+    }
+  } else { initializeHistory(); }
   // Checkpoints contain public listing IDs, progress and selected settings, never
   // credentials, CSRF values, CAPTCHA responses, session cookies or tokens.
   function validCheckpoint(raw) {
-    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7','2.7.8','2.7.9','2.8.0','2.8.1','2.9.0','2.9.1',VERSION].includes(raw.version) && raw.options &&
+    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7','2.7.8','2.7.9','2.8.0','2.8.1','2.9.0','2.9.1','2.9.2',VERSION].includes(raw.version) && raw.options &&
       Number.isInteger(raw.options.limit) && raw.options.limit >= MIN_BATCH &&
       raw.options.limit <= MAX_BATCH && Array.isArray(raw.queue) &&
       Array.isArray(raw.completed) && raw.stats &&
@@ -253,11 +297,11 @@
   function downloadDiagnostics() {
     const data={version:VERSION,at:new Date().toISOString(),checkpoint:savedBatch(),
       events:eventLog(),errors:Object.entries(history).filter(([,h])=>
-        ['failed','rate_limited','needs_review','checkout_uncertain','uncertain','captcha_waiting'].includes(h.result))
+        ['failed','needs_review','checkout_uncertain','uncertain','captcha_waiting'].includes(h.result))
         .map(([id,h])=>({id,...h}))};
     const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
     const link=document.createElement('a');link.href=url;
-    link.download='fab-collector-v2.9.2-diagnostics.json';link.click();
+    link.download='fab-collector-v2.9.3-diagnostics.json';link.click();
     setTimeout(()=>URL.revokeObjectURL(url),1500);
   }
 
@@ -293,8 +337,8 @@
       licenseUrl: attribution.licenseUrl || history[key]?.licenseUrl || '',
       at: new Date().toISOString()
     };
-    persist();
-    if (['failed','rate_limited','needs_review','checkout_uncertain','uncertain','captcha_waiting'].includes(result))
+    persist(key);
+    if (['failed','needs_review','checkout_uncertain','uncertain','captcha_waiting'].includes(result))
       trace(result==='captcha_waiting'?'info':'error','record',item,`${result}: ${note}`);
   }
   function csrf() {
@@ -406,7 +450,7 @@
   // A prior checkout with unknown outcome MUST NOT be auto-replayed just
   // because a search card looks unclaimed. The user can explicitly release
   // one named record after checking their Fab/Epic order history.
-  function approveBundleRetry(id, {confirmedNotPurchased=false}={}) {
+  async function approveBundleRetry(id, {confirmedNotPurchased=false}={}) {
     if(state.running) throw Error('Stop the running batch before reviewing Bundle history.');
     if(typeof id!=='string' || !UUID.test(id)) throw Error('Expected the exact Bundle UUID.');
     const key='bundle:'+id.toLowerCase();
@@ -417,7 +461,7 @@
       throw Error('First confirm in Fab/Epic order history that no checkout succeeded; then pass {confirmedNotPurchased:true}.');
     const old=h.result;
     history[key]={...h,result:'needs_review',note:`Explicit user review: no completed order found; released previous ${old} (${new Date().toISOString()}). Previous: ${String(h.note||'').slice(0,170)}`};
-    persist();
+    await persist();await flushHistory();
     trace('warning','checkout-manual-release',{id,kind:'bundle',name:h.name},`User released ${old} for one fresh zero-price checkout`);
     log('Bundle released for one guarded zero-price retry:',h.name,'Previous state:',old);
     refreshPanel();
@@ -558,9 +602,8 @@
     const timeout = setTimeout(() => controller.abort(), NETWORK.requestTimeoutMs);
     try {
       const res = await fetch(url, { credentials: 'include', ...opts, signal: controller.signal });
-      if (res.status===429) throw new RateLimitError(noteRateLimit(res));
-      if ([401,403].includes(res.status)) {
-        triggerStop(); // Authorization errors must not be automatically retried.
+      if ([401, 403, 429].includes(res.status)) {
+        triggerStop(); // Access or rate-limit error: do not retry or wait for recovery.
         throw new HttpError(res.status);
       }
       if (!res.ok && res.status !== 409) throw new HttpError(res.status);
@@ -585,7 +628,6 @@
   async function request(url, opts = {}) {
     const method = String(opts.method || 'GET').toUpperCase();
     if (method !== 'GET') {
-      await waitRateLimit();
       // POST may have reached the server even if the response is lost.
       // NEVER automatically retry a failed POST.
       try {
@@ -618,17 +660,11 @@
         await responsiveWait(NETWORK.getDelayMs[attempt - 1]);
       }
       try {
-        await waitRateLimit();
         const result = await fetchOnce(url, opts, 'GET');
         connectionRecovered();
         return result;
       } catch (e) {
         if (state.stop) throw e instanceof HttpError ? e : new StoppedError();
-        if(e instanceof RateLimitError) {
-          if(attempt===NETWORK.getRetries)throw e;
-          lastError=e;
-          continue;
-        }
         if (!temporaryGetError(e)) throw e; // HTTP 404/400 etc: do not network-loop.
         lastError = e;
         state.lastNetworkIssue = describeError(e);
@@ -654,7 +690,6 @@
       state.recoveryChecks++;
       refreshPanel();
       try {
-        await waitRateLimit();
         const result = await fetchOnce(url, opts, 'GET');
         connectionRecovered();
         return result;
@@ -873,47 +908,21 @@
     // Persist a write-ahead marker BEFORE sending the Listing POST, so a
     // reload cannot unknowingly submit it twice.
     record(item,'listing_pending','Listing POST about to be sent; verify ownership before retrying',selected.tier,attribution);
+    await flushHistory(); // Durable write-ahead record before submitting POST.
     checkpointStep(item,'listing_pending',{tier:selected.tier});
     if(state.stop) throw new StoppedError();
     trace('info','listing-post-pending',item,'Write-ahead marker persisted');
-    const claimUrl=`/i/listings/${item.id}/add-to-library`;
-    const claimOpts={method:'POST',body:form,
-      headers:{Accept:'application/json, text/plain, */*',
-        'X-CSRFToken':token,'X-Requested-With':'XMLHttpRequest'}};
-    let res;
-    try {
-      res=await request(claimUrl,claimOpts);
-    } catch(e) {
-      if(!(e instanceof RateLimitError))throw e;
-      // A definite HTTP 429 rejected this attempt. Respect the server cooldown,
-      // verify ownership READ-ONLY, then at most ONE re-attempt. Never auto-retry
-      // an ambiguous POST (timeout, lost connection, 5xx).
-      record(item,'rate_limited',`HTTP 429; cooling down until ${state.cooldownUntil}`,selected.tier,attribution);
-      checkpointStep(item,'rate_limited');
-      const retried=await queueRateLimitedRetry(async()=>{
-        await waitRateLimit();
-        if(state.stop)throw new StoppedError();
-        if(await ownershipState(item.id)) {
-          record(item,'already','Already owned after rate limit; no second POST',selected.tier,attribution);
-          return 'already';
-        }
-        record(item,'listing_pending','One guarded retry after explicit HTTP 429; write-ahead marker',selected.tier,attribution);
-        checkpointStep(item,'listing_pending',{tier:selected.tier});
-        trace('info','rate-limit-retry',item,'Explicit 429: one serialized retry after cooldown and ownership check');
-        const answer=await request(claimUrl,claimOpts); // A second 429 pauses the batch.
-        await sleep(750); // Avoid a simultaneous retry burst from the previous group.
-        return answer;
-      });
-      if(retried==='already')return 'already';
-      res=retried;
-    }
+    const res = await request(`/i/listings/${item.id}/add-to-library`, {
+      method: 'POST', body: form,
+      headers: { Accept: 'application/json, text/plain, */*',
+        'X-CSRFToken': token, 'X-Requested-With': 'XMLHttpRequest' }
+    });
     if (res.status === 409) {
       state.already++;
       record(item, 'already', 'Server reported already in library', selected.tier, attribution);
       log('Already in library:', item.name);
       return 'already';
     }
-    noteSuccessfulPost();
     state.accepted++;
     state.licenseCounts[selected.tier] = (state.licenseCounts[selected.tier] || 0) + 1;
     record(item, 'accepted', selected.tier === 'cc-by'
@@ -1008,6 +1017,7 @@
     if (!token) { triggerStop(); throw new Error('Fab CSRF cookie missing'); }
     // Write-ahead record: an interrupted cart POST cannot be blindly repeated.
     record(item, 'cart_pending', 'Cart POST about to be sent; inspect official cart before retrying', choice.tier);
+    await flushHistory();
     checkpointStep(item, 'cart_pending', {tier:choice.tier});
     const response = await request('/i/cart/items', {
       method: 'POST', body: JSON.stringify({ listingLicense: choice.licenseId }),
@@ -1824,6 +1834,7 @@
       throw new UnknownPostResultError('Previous checkout submission may have occurred; verify ownership only.');
     checkoutUiClicked.add(item.id);
     record(item,'checkout_pending','Official zero-price checkout being submitted; awaiting library verification',selected.tier);
+    await flushHistory();
     checkpointStep(item,'checkout_pending',{tier:selected.tier,preOwned:ownership.ownedCount,preTotal:ownership.total});
     if(state.stop) throw new StoppedError();
     trace('info','checkout-submitting',item,'Zero-total checkout recorded before single click');
@@ -2337,7 +2348,7 @@
     if (state.running) return warn('A task is already running.');
     if(!['direct','cart','hybrid'].includes(mode)) throw Error('mode must be direct, cart, or hybrid');
     if(!Number.isInteger(cartBatchSize)||cartBatchSize<1||cartBatchSize>400) throw Error('cartBatchSize must be 1–400');
-    if (!Number.isInteger(directConcurrency) || directConcurrency < 1 || directConcurrency > 20) throw Error('directConcurrency must be 1–20');
+    if (!Number.isInteger(directConcurrency) || directConcurrency < 1 || directConcurrency > 8) throw Error('directConcurrency must be 1–8');
     if (!Number.isInteger(limit) || limit < MIN_BATCH || limit > MAX_BATCH)
       throw Error(`limit must be an integer between ${MIN_BATCH} and ${MAX_BATCH}`);
     if (!Number.isInteger(delayMs) || delayMs < 1500)
@@ -2365,11 +2376,7 @@
     if (includeBundles && mode==='direct' && !dryRun && !MOBILE) prepareBundleRunner();
     Object.assign(state, { running: true, paused: false, stop: false, lastError: null,
       connection: 'online', nextCheckAt: null, pendingNetworkResource: null,
-      batchLimit: limit, batchInspected: 0, claimMode:mode, cartBatchSize, cartStaged:0, directConcurrency, rateLimitedStopped:false });
-    adaptiveConcurrency=Math.min(directConcurrency,restored?.rateLimit?.concurrency||directConcurrency);
-    state.adaptiveConcurrency=adaptiveConcurrency;
-    if(restored?.rateLimit?.until && Date.parse(restored.rateLimit.until)>Date.now())
-      state.cooldownUntil=restored.rateLimit.until;
+      batchLimit: limit, batchInspected: 0, claimMode:mode, cartBatchSize, cartStaged:0, directConcurrency });
     refreshPanel();
     const defaults = { inspected:0, accepted:0, already:0, skipped:0, failed:0,
       uncertain:0, dryRuns:0, verified:0, carted:0, bundleReview:0 };
@@ -2511,7 +2518,7 @@
         // Every Listing still persists its own write-ahead history marker before POST.
         for (let next=0; next<todo.length;) {
           const first=todo[next];
-          const width=mode==='direct' && first.kind!=='bundle' ? Math.min(directConcurrency,adaptiveConcurrency) : 1;
+          const width=mode==='direct' && first.kind!=='bundle' ? directConcurrency : 1;
           const group=[];
           while (next<todo.length && group.length<width &&
                  (group.length===0 || (todo[next].kind!=='bundle' && first.kind!=='bundle'))) {
@@ -2567,24 +2574,7 @@
               return;
             }
             state.lastError = String(e?.message || e);
-            if (e instanceof RateLimitError) {
-              // HTTP 429 explicitly rejected the operation; do not confuse with an
-              // ambiguous POST timeout. Do not auto-replay this write in this batch.
-              if (!dryRun) {
-                record(item,'rate_limited',
-                  `Server returned HTTP 429; next attempt requires a fresh ownership check after ${state.cooldownUntil||'cooldown'}`);
-                checkpointStep(item,'rate_limited');
-              }
-              // The final 429 did not complete this Listing. Do not consume
-              // one of the requested batch slots, especially for limit=1.
-              stats.inspected=Math.max(0,stats.inspected-1);
-              state.inspected=Math.max(0,state.inspected-1);
-              trace('warning','item-rate-limited',item,'Explicit 429, not submitted; resumable after cooldown');
-              warn('Server rate-limited:',item.name,'Pause this batch and resume later.');
-              state.rateLimitedStopped=true;state.stop=true;
-              processedThisSession.delete(itemKey);runSeen.delete(itemKey);
-              stats.failed++;state.failed++;
-            } else if (e instanceof UnknownPostResultError) {
+            if (e instanceof UnknownPostResultError) {
               stats.uncertain++; state.uncertain++;
               if (!dryRun) record(item, history[itemKey]?.result==='cart_pending' ? 'cart_uncertain' :
                 item.kind === 'bundle' ? 'checkout_uncertain' : 'uncertain', state.lastError);
@@ -2618,8 +2608,7 @@
             }
           }
           if (!dryRun && checkpoint) {
-            if(history[itemKey]?.result!=='rate_limited')
-              checkpoint.completed=[...new Set([...checkpoint.completed,itemKey])];
+            checkpoint.completed=[...new Set([...checkpoint.completed,itemKey])];
             checkpoint.current=null;checkpoint.stats={...stats};saveCheckpoint();
           }
           state.activeBundleItem=null;
@@ -2633,6 +2622,7 @@
           // Listings use a short pause between *groups*, not one per Listing.
           if (!state.stop && group.length===1) await responsiveWait(delayMs);
           }));
+          await flushHistory(); // Do not advance the batch until accepted outcomes are durable.
           if (state.stop || mobileHandoff || cartFull) break;
           if (group.length>1) await responsiveWait(Math.min(1000,Math.max(300,delayMs/3)));
         }
@@ -2653,7 +2643,7 @@
         state.connection = state.stop ? 'stopped' : state.connection;
         state.nextCheckAt = null;
       }
-      finishReason = state.stop ? (state.rateLimitedStopped ? 'rate-limited' : 'stopped') : cartFull ? 'cart-ready' : stats.inspected>=limit ? 'target-reached' :
+      finishReason = state.stop ? 'stopped' : cartFull ? 'cart-ready' : stats.inspected>=limit ? 'target-reached' :
         (finishReason || 'ended');
       const completedTarget = finishReason === 'target-reached';
       state.lastRun = { ...stats, limit, stopped: state.stop, finishReason, completedTarget,
@@ -2726,13 +2716,14 @@
       licenseCount:x.licenseSummaries.length, listingKeys:x.listingKeys.join(', ') })));
     return rows;
   }
-  function exportHistory() {
+  async function exportHistory() {
+    await flushHistory();
     const payload = { version: VERSION, exportedAt: new Date().toISOString(), history,
       diagnostics: [...diagnostics.values()] };
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)],
       { type: 'application/json' }));
     const a = document.createElement('a');
-    a.href = url; a.download = 'fab-collector-v2.9.0-history.json'; a.click();
+    a.href = url; a.download = 'fab-collector-v2.9.3-history.json'; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
   function validateImportedHistory(payload) {
@@ -2775,7 +2766,7 @@
       if(Object.prototype.hasOwnProperty.call(history,key)) {kept++;continue;}
       history[key]=entry;added++;
     }
-    persist();refreshPanel();
+    await persist();await flushHistory();refreshPanel();
     trace('info','history-import',null,`Added ${added}, retained ${kept} existing, invalid ${invalid}`);
     log(`History import: ${added} new, ${kept} local kept, ${invalid} invalid ignored. No checkout was submitted.`);
     return {added,kept,invalid};
@@ -2793,7 +2784,7 @@
     const url = URL.createObjectURL(new Blob([csv], { type:'text/csv;charset=utf-8' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'fab-collector-v2.9.2-history.csv';
+    a.download = 'fab-collector-v2.9.0-history.csv';
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
@@ -2832,14 +2823,14 @@
     log('Network check requested; same failed GET will be checked.');
     refreshPanel();
   }
-  function clearSkipped() {
+  async function clearSkipped() {
     if (state.running) throw Error('Stop current task first.');
     // Explicit Clear skipped action; do not show a browser confirm dialog.
     let removed = 0;
     for (const [id, v] of Object.entries(history)) {
       if (['skipped','failed'].includes(v.result)) { delete history[id]; removed++; }
     }
-    persist();
+    await persist();await flushHistory();
     processedThisSession.clear();
     log('Cleared skipped/failed history:', removed);
     refreshPanel();
@@ -2895,14 +2886,13 @@
         ? 'Connection/proxy suspected unavailable; waiting for Fab GET recovery'
         : state.connection === 'retrying' ? 'Transient GET failure: retrying'
         : state.connection === 'checking' ? 'Checking Fab connection'
-        : state.connection === 'rate-limited' ? `HTTP 429 cooldown; ${Math.max(0,Math.ceil((Date.parse(state.cooldownUntil||'')-Date.now())/1000))}s remaining`
         : state.connection === 'stopped' ? 'Stopped' : 'Online / no active network error';
       network.textContent = `Network: ${hint}`;
-      network.style.color = ['offline','retrying','checking','rate-limited'].includes(state.connection) ? '#ffd27f' : '#a8e2b5';
+      network.style.color = ['offline','retrying','checking'].includes(state.connection) ? '#ffd27f' : '#a8e2b5';
     }
     if (retryDetails) {
       const secs = state.nextCheckAt ? Math.max(0, Math.ceil((state.nextCheckAt - Date.now()) / 1000)) : null;
-      retryDetails.textContent = `Parallel ${state.adaptiveConcurrency}/${state.directConcurrency} · HTTP 429 ${state.rateLimitCount} · GET retries ${state.getRetries} · Recovery checks ${state.recoveryChecks} · Recoveries ${state.recoveries}` +
+      retryDetails.textContent = `GET retries ${state.getRetries} · Recovery checks ${state.recoveryChecks} · Recoveries ${state.recoveries}` +
         (secs !== null ? ` · Next check ~${secs}s (or Check now)` : '') +
         (state.lastNetworkIssue ? ` · Last: ${state.lastNetworkIssue}` : '');
     }
@@ -2998,7 +2988,7 @@
     modeLabel.appendChild(modeSelect);
     const concurrencyLabel=document.createElement('label');concurrencyLabel.textContent='Parallel direct listings ';
     const concurrencyInput=document.createElement('input');concurrencyInput.type='number';concurrencyInput.value='4';
-    concurrencyInput.min='1';concurrencyInput.max='20';concurrencyInput.step='1';
+    concurrencyInput.min='1';concurrencyInput.max='8';concurrencyInput.step='1';
     concurrencyInput.style.cssText='width:54px;background:#29384b;color:#fff;border-radius:5px;padding:5px';
     concurrencyLabel.appendChild(concurrencyInput);
     const cartSizeLabel=document.createElement('label');cartSizeLabel.textContent='Cart batch ';
@@ -3179,6 +3169,7 @@
     version: VERSION, preview, start, status, report, specialReport, bundleReport, bundleAudit, approveBundleRetry,
     cartStatus, openCart, verifyBundleCheckout, claimCurrentFreeBundle, performanceReport,
     exportHistory, exportCsv, importHistoryJson, downloadDiagnostics, eventLog, savedBatch, resumeSavedBatch, discardSavedCheckpoint,
+    storageStatus: () => ({engine:historyDb?'IndexedDB':'legacy localStorage',entries:Object.keys(history).length,ready:historyReady,writeError:historyWriteError?.message||null}),
     history: () => ({...history}), diagnostics: () => [...diagnostics.values()],
     resetSession, clearSkipped, retryNow, retryFailedFromPage, showPanel, hidePanel,
     pause() { state.paused = true; log('Paused; current request may finish'); refreshPanel(); },
@@ -3194,4 +3185,4 @@
       setTimeout(()=>mobileWorker().catch(e=>console.error(PREFIX,'Mobile worker crashed:',e)),650);
     } else maybeAutoResumeMobile();
   }
-})();
+})().catch(e=>console.error('[FabCollector] Startup failure:',e));

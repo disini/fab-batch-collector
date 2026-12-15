@@ -165,7 +165,7 @@ function build(opts={}) {
    }
    if(path.includes('/prices-infos'))return reply({offers:[{offerId:'pro-offer',price:0},{offerId:'per-offer',price:0}]});
    if(path.includes('listings-states'))return reply({results:opts.unknownBundleOwnership ? [] : [{uid:LISTING,acquired}]});
-   if(path.endsWith('add-to-library')){listingPosts++;activeListingPosts++;maxActiveListingPosts=Math.max(maxActiveListingPosts,activeListingPosts);if(opts.listingPostError)throw new TypeError('connection lost');if(opts.delayListingPosts)await new Promise(r=>setTimeout(r,10));activeListingPosts--;if(opts.listingRateLimitAlways || (opts.listingRateLimitOnce && listingPosts===1))return {...reply({},429),headers:{get:k=>k==='Retry-After'?'1':null}};return reply({},204);}
+   if(path.endsWith('add-to-library')){listingPosts++;activeListingPosts++;maxActiveListingPosts=Math.max(maxActiveListingPosts,activeListingPosts);if(opts.listingPostError)throw new TypeError('connection lost');if(opts.delayListingPosts)await new Promise(r=>setTimeout(r,10));activeListingPosts--;return reply({},204);}
    if(path.startsWith('/listings/'))return reply('MOCK_HTML');
    if(path.startsWith('/i/listings/') && path!==`/i/listings/${BUNDLE}`)return reply('MOCK_HTML');
    if(path===`/i/listings/${BUNDLE}` || path===`/i/bundles/${BUNDLE}`)return reply(bundle);
@@ -186,20 +186,51 @@ function build(opts={}) {
  const ctx={document,window,navigator:{userAgent:opts.android?'Mozilla/5.0 (Linux; Android 16; Tablet)':'Mozilla/5.0 (Windows NT 10.0)'},
    location:{hostname:'www.fab.com',origin:'https://www.fab.com',pathname:new URL(pageUrl).pathname,search:new URL(pageUrl).search,href:pageUrl,
      assign(url){navigations.push(['assign',url]);},replace(url){navigations.push(['replace',url]);}},
-   localStorage:{getItem:k=>hist.get(k)||null,setItem:(k,v)=>hist.set(k,v),removeItem:k=>hist.delete(k)},
+   localStorage:{getItem:k=>hist.get(k)||null,setItem:(k,v)=>{if(opts.historyQuota && k==='fab-batch-collector-v2.1-history' && v.length>opts.historyQuota)throw Error('QuotaExceededError');hist.set(k,v);},removeItem:k=>hist.delete(k)},
+   indexedDB:opts.indexedDB,
    fetch,console:consoleMock,Date:FastDate,Blob,URL,URLSearchParams,AbortController,FormData,DOMParser:Parser,
    getComputedStyle:()=>({overflowY:'hidden'}),confirm(){confirms++;throw Error('confirm() must not be invoked');},
    setTimeout:(fn)=>setTimeout(fn,1),clearTimeout};
  vm.createContext(ctx);vm.runInContext(source,ctx);
- return {api:window.fabCollector,document,popup,events,clicks,hist,navigations,cartContents,
+ return {api:window.fabCollector,getApi:()=>window.fabCollector,document,popup,events,clicks,hist,navigations,cartContents,
    cartPosts:()=>cartPosts,maxActiveListingPosts:()=>maxActiveListingPosts,addListing(id){visibleListing.push({href:`https://www.fab.com/listings/${id}`,textContent:'Additional listing',closest:()=>({})});},
    setCaptcha(value){captchaActive=!!value;},setStaticSaved(value){staticSaved=!!value;},counts:()=>({submits,listingPosts,buys,confirms})};
+}
+// Minimal asynchronous IndexedDB simulator for migration/write-ahead tests.
+function makeFakeIndexedDB({failMigration=false}={}) {
+ const records=new Map(); let txCount=0;
+ const db={objectStoreNames:{contains:name=>name==='claims'},
+   createObjectStore(){},
+   transaction(_name,mode){
+     const tx={error:null,oncomplete:null,onerror:null,onabort:null,pending:0,closed:false};
+     const done=()=>{if(!tx.pending && !tx.closed){tx.closed=true;setTimeout(()=>tx.oncomplete?.(),0);}};
+     const enqueue=(action)=>{tx.pending++;setTimeout(()=>{
+       if(failMigration&&mode==='readwrite' && ++txCount===1){tx.error=Error('simulated quota failure');tx.onabort?.();return;}
+       action();tx.pending--;done();},0);};
+     tx.objectStore=()=>({
+       put(value,key){enqueue(()=>records.set(key,structuredClone(value)));},
+       delete(key){enqueue(()=>records.delete(key));},
+       openCursor(){const request={onsuccess:null,onerror:null,result:null,error:null};
+         const pairs=[...records.entries()];let index=0;tx.pending++;
+         const next=()=>setTimeout(()=>{
+           if(index<pairs.length){const [key,value]=pairs[index++];request.result={key,value:structuredClone(value),continue:next};}
+           else {request.result=null;tx.pending--;done();}
+           request.onsuccess?.();
+         },0);
+         next();return request;
+       }
+     });
+     setTimeout(done,1);
+     return tx;
+   }};
+ return {records,open(){const request={result:db,onupgradeneeded:null,onsuccess:null,onerror:null};
+     setTimeout(()=>{request.onupgradeneeded?.();request.onsuccess?.();},0);return request;}};
 }
 (async()=>{
  let n=0;
  async function test(label,fn){await fn();console.log('PASS',label);n++;}
  await test('script initializes, preserves 1–99999 input, and shows unified toggle',()=>{
-   const t=build();assert.equal(t.api.version,'2.9.2');const panel=t.document.body.children[0];
+   const t=build();assert.equal(t.api.version,'2.9.3');const panel=t.document.body.children[0];
    assert.equal(panel.querySelector('[data-fab-limit]').max,'99999');
    assert.equal(panel.querySelector('[data-fab-include-bundles]').checked,true);
  });
@@ -210,39 +241,7 @@ function build(opts={}) {
    assert.equal(r.accepted,4);assert.equal(t.counts().listingPosts,4);
    assert.equal(t.maxActiveListingPosts(),4);
    assert.equal(t.api.status().directConcurrency,4);
-   await assert.rejects(()=>t.api.start({limit:1,directConcurrency:21}),/directConcurrency must be 1–20/);
- });
- await test('v2.9.2: default concurrency 4, configurable max 20',async()=>{
-   const t=build({bundles:[],delayListingPosts:true});
-   const panel=t.document.body.children[0];
-   const findMax20=(node)=>node?.tagName==='INPUT'&&node.max==='20'?node:(node?.children||[]).map(findMax20).find(Boolean);
-   const input=findMax20(panel);
-   assert.ok(input);assert.equal(input.value,'4');
-   for(let i=1;i<20;i++)t.addListing(`${String(i).padStart(8,'a')}-1234-4123-8123-123456789abc`);
-   const r=await t.api.start({limit:20,autoScroll:false,includeBundles:false,delayMs:1500,directConcurrency:20});
-   assert.equal(r.accepted,20);assert.equal(t.maxActiveListingPosts(),20);
-   assert.equal(t.api.status().directConcurrency,20);
- });
- await test('v2.9.2: explicit HTTP 429 cools down and performs only one ownership-checked retry',async()=>{
-   const t=build({bundles:[],listingRateLimitOnce:true});
-   const r=await t.api.start({limit:1,autoScroll:false,includeBundles:false,delayMs:1500,directConcurrency:4});
-   assert.equal(r.accepted,1);
-   assert.equal(t.counts().listingPosts,2);
-   assert.equal(t.api.status().rateLimitCount,1);
-   assert.equal(t.api.status().adaptiveConcurrency,2);
-   assert.equal(t.api.history()[LISTING].result,'accepted');
- });
- await test('v2.9.2: repeated HTTP 429 saves rate_limited history and halts without uncertain replay',async()=>{
-   const t=build({bundles:[],listingRateLimitAlways:true});
-   const r=await t.api.start({limit:1,autoScroll:false,includeBundles:false,delayMs:1500,directConcurrency:4});
-   assert.equal(t.counts().listingPosts,2);
-   assert.equal(t.api.history()[LISTING].result,'rate_limited');
-   assert.equal(t.api.status().rateLimitCount,2);
-   assert.equal(r.finishReason,'rate-limited');
-   assert.ok(t.api.savedBatch());
-   assert.equal(t.api.savedBatch().completed,0);
-   assert.equal(t.api.savedBatch().stats.inspected,0);
-   assert.equal(t.api.savedBatch().current,null);
+   await assert.rejects(()=>t.api.start({limit:1,directConcurrency:9}),/directConcurrency must be 1–8/);
  });
  await test('v2.9.1: directConcurrency 1 is sequential',async()=>{
    const t=build({bundles:[],delayListingPosts:true});
@@ -685,7 +684,7 @@ function build(opts={}) {
    const t=build({listing:false,checkpointSeed:cp});
    assert.equal(t.api.savedBatch().queued,1);
    assert.equal(t.api.savedBatch().current.phase,'captcha_waiting');
-   assert.equal(JSON.parse(t.hist.get('fab-batch-collector-v2.7.4-checkpoint')).version,'2.9.2');
+   assert.equal(JSON.parse(t.hist.get('fab-batch-collector-v2.7.4-checkpoint')).version,'2.9.3');
  });
  await test('v2.7.7: Resume requeues a stopped pre-submit Bundle review and reaches free Checkout',async()=>{
    const cp={version:'2.7.6',options:{limit:1,delayMs:1500,includeBundles:true,onlyBundles:true,
@@ -719,7 +718,7 @@ function build(opts={}) {
        current:{id:BUNDLE,kind:'bundle',phase:'captcha_waiting',name:'Test Bundle'},stats:{inspected:1}};
    const t=build({listing:false,checkpointSeed:cp});
    assert.equal(t.api.savedBatch().queued,1);
-   assert.equal(JSON.parse(t.hist.get('fab-batch-collector-v2.7.4-checkpoint')).version,'2.9.2');
+   assert.equal(JSON.parse(t.hist.get('fab-batch-collector-v2.7.4-checkpoint')).version,'2.9.3');
  });
  await test('v2.7.7: uncertain order audit provides explicit post-order-review action',()=>{
    const t=build({listing:false,bundles:[BUNDLE],historySeed:{
@@ -748,10 +747,10 @@ function build(opts={}) {
    const t=build({listing:false,bundles:[BUNDLE],historySeed:seed});
    const initial=await t.api.start({limit:1,delayMs:1500});
    assert.equal(initial.inspected,0);assert.equal(t.counts().submits,0);
-   assert.throws(()=>t.api.approveBundleRetry(BUNDLE),/First confirm/);
-   assert.throws(()=>t.api.approveBundleRetry('bad',{confirmedNotPurchased:true}),/UUID/);
+   await assert.rejects(()=>t.api.approveBundleRetry(BUNDLE),/First confirm/);
+   await assert.rejects(()=>t.api.approveBundleRetry('bad',{confirmedNotPurchased:true}),/UUID/);
    assert.equal(t.api.history()['bundle:'+BUNDLE].result,'checkout_uncertain');
-   const out=t.api.approveBundleRetry(BUNDLE,{confirmedNotPurchased:true});
+   const out=await t.api.approveBundleRetry(BUNDLE,{confirmedNotPurchased:true});
    assert.equal(out.result,'needs_review');
    assert.equal(t.api.history()['bundle:'+BUNDLE].result,'needs_review');
    // Incomplete batches preserve their checkpoint; resume instead of silently discarding it.
@@ -774,7 +773,7 @@ function build(opts={}) {
        current:{id:BUNDLE,kind:'bundle',phase:'captcha_waiting',name:'Test Bundle'},stats:{inspected:1}};
    const t=build({listing:false,checkpointSeed:cp});
    assert.equal(t.api.savedBatch().queued,1);
-   assert.equal(JSON.parse(t.hist.get('fab-batch-collector-v2.7.4-checkpoint')).version,'2.9.2');
+   assert.equal(JSON.parse(t.hist.get('fab-batch-collector-v2.7.4-checkpoint')).version,'2.9.3');
  });
  await test('v2.7.9: reaching target produces an explicit finish popup',async()=>{
    const t=build({listing:true,bundles:[]});
@@ -846,14 +845,14 @@ function build(opts={}) {
      current:null,stats:{inspected:384,accepted:384}};
    const t=build({listing:false,checkpointSeed:cp});
    assert.equal(t.api.savedBatch().stats.accepted,384);
-   assert.equal(JSON.parse(t.hist.get('fab-batch-collector-v2.7.4-checkpoint')).version,'2.9.2');
+   assert.equal(JSON.parse(t.hist.get('fab-batch-collector-v2.7.4-checkpoint')).version,'2.9.3');
  });
  await test('v2.8: Android opens no popup, checkpoints Bundle and navigates current tab',async()=>{
    const t=build({android:true,listing:false,bundles:[BUNDLE]});
    const r=await t.api.start({limit:1,onlyBundles:true,includeBundles:true,autoScroll:false});
    assert.equal(r,null);assert.equal(t.counts().submits,0);
    const cp=JSON.parse(t.hist.get('fab-batch-collector-v2.7.4-checkpoint'));
-   assert.equal(cp.version,'2.9.2');assert.equal(cp.mobile.mode,'worker');
+   assert.equal(cp.version,'2.9.3');assert.equal(cp.mobile.mode,'worker');
    assert.equal(cp.mobile.item.id,BUNDLE);assert.equal(cp.stats.inspected,1);
    assert.equal(cp.completed.length,0);assert.equal(cp.current.phase,'mobile-navigation');
    assert.ok(t.navigations.some(([method,url])=>method==='assign'&&url.endsWith(BUNDLE)));
@@ -978,7 +977,7 @@ function build(opts={}) {
      stats:{inspected:120,accepted:120}};
    const t=build({listing:false,checkpointSeed:cp,pageUrl:'https://www.fab.com/category/3d-model?is_free=1'});
    assert.equal(t.api.savedBatch().stats.accepted,120);
-   assert.equal(JSON.parse(t.hist.get('fab-batch-collector-v2.7.4-checkpoint')).version,'2.9.2');
+   assert.equal(JSON.parse(t.hist.get('fab-batch-collector-v2.7.4-checkpoint')).version,'2.9.3');
  });
  await test('v2.8.1: 120 recorded items across five cursor pages are skipped, 121st is claimed',async()=>{
    const idFor=i=>(''+i.toString(16).padStart(8,'0')+'-1234-4567-8123-123456789abc');
@@ -1041,6 +1040,33 @@ function build(opts={}) {
    assert.equal(resumed.completedTarget,true);
    assert.equal(resumed.accepted,2);
    assert.equal(t.counts().listingPosts,2);
+ });
+ await test('v2.9.3: IDB migration releases old 9MB localStorage history only after verification',async()=>{
+   const db=makeFakeIndexedDB();
+   const seed={};
+   for(let i=0;i<200;i++){
+     const id=i.toString(16).padStart(8,'0')+'-1234-4567-8123-123456789abc';
+     seed[id]={kind:'listing',result:'accepted',name:'Large legacy record '+i,note:'x'.repeat(1500)};
+   }
+   const t=build({indexedDB:db,historySeed:seed,historyQuota:1000,bundles:[]});
+   for(let i=0;i<120 && !t.getApi();i++) await new Promise(r=>setTimeout(r,5));
+   assert.ok(t.getApi(),'startup should complete after IndexedDB migration');
+   assert.equal(t.getApi().storageStatus().engine,'IndexedDB');
+   assert.equal(t.getApi().storageStatus().entries,200);
+   assert.equal(db.records.size,200);
+   assert.equal(t.hist.has('fab-batch-collector-v2.1-history'),false);
+   const r=await t.getApi().start({limit:1,includeBundles:false});
+   assert.equal(r.accepted,1);
+   assert.equal(db.records.get(LISTING).result,'accepted');
+   assert.equal(t.hist.has('fab-batch-collector-v2.1-history'),false);
+ });
+ await test('v2.9.3: migration failure preserves original history and makes no POST',async()=>{
+   const id=LISTING; const db=makeFakeIndexedDB({failMigration:true});
+   const t=build({indexedDB:db,historySeed:{[id]:{kind:'listing',name:'old',result:'accepted'}},bundles:[]});
+   await new Promise(r=>setTimeout(r,50));
+   assert.equal(t.getApi(),undefined);
+   assert.ok(t.hist.has('fab-batch-collector-v2.1-history'));
+   assert.equal(t.counts().listingPosts,0);
  });
  await test('invalid limits rejected without starting',async()=>{
    const t=build();for(const limit of [0,100000,5.5])

@@ -1,21 +1,33 @@
-# Fab Batch Collector v2.9.2 — Adaptive Direct Rate Limiting (Desktop + Android)
+# Fab Batch Collector v2.9.3 — IndexedDB History Storage
 
-## What changed in v2.9.2
+> **Migration safety**: Before first use, save an **Export JSON** backup from the currently running version, and copy your saved batch checkpoint separately. Do not clear Fab site data.
 
-- **Direct** mode now defaults to **4 concurrent Listings**, while retaining a configurable **1–20** upper bound. Setting 20 is an experiment, not a guaranteed service-safe rate.
-- The Collector explicitly handles **HTTP 429** responses: obeys `Retry-After` if supplied (otherwise waits **at least 60 seconds**), halves the *effective* concurrency, and serializes guarded retries to avoid a simultaneous second wave.
-- Following an explicit 429 rejection of a Listing POST, it writes `rate_limited` to history, waits, performs a **read-only ownership check**, and attempts **at most one** additional POST. A repeated 429 ends the batch as `rate-limited`, preserves its checkpoint and leaves the item eligible for later inspection. **Network timeouts/5xx/unknown POST outcomes are never automatically replayed.**
-- After **40 confirmed POST successes** without another 429, effective concurrency can grow by one up to the user-selected cap. Panel diagnostics display `Parallel effective/target`, `HTTP 429` count and cooldown time.
-- Bundle checkout remains serialized and still requires official zero-price verification. CAPTCHA is never solved automatically.
-- 94 offline checks passed; **live Fab throttle behavior is not verified**, and the server can impose other constraints. `accepted` means server acceptance, not independent Library verification.
+## What changed in v2.9.3
 
-**Recovery:** Stay on the *same search URL* and use **Resume saved batch** after a rate-limited stop; do **not** discard your saved checkpoint or clear history. Previously uncertain or pending submissions remain protected. If there are many old `failed` entries from v2.9.1, review those before manually retrying—do not blindly resubmit unknown outcomes.
+- Claim history is stored in the browser's **IndexedDB** database `fab-batch-collector-history`, object store `claims`, one record per Listing or Bundle. Normal claims no longer rewrite the complete multi-megabyte history JSON into `localStorage`.
+- On first startup, the script reads the existing `fab-batch-collector-v2.1-history` localStorage key and any earlier history, transfers entries to IndexedDB in a database transaction, then **reads them back and checks every key**. Only after successful verification does it remove the large legacy localStorage copy to free quota.
+- If migration fails, the old history stays untouched and the script refuses to start; no claim POST is sent.
+- Before posting a Listing, cart item, or Bundle checkout, a `*_pending` write-ahead record is committed to IndexedDB. Post-acceptance results are flushed at the end of each concurrent group. This preserves recovery and avoids blind retries.
+- The old localStorage checkpoint and event keys are preserved for v2.9.1 and prior-version compatibility.
+- Exports and imports still support the project's existing JSON format. Imports wait for IndexedDB writes before reporting completion.
+- Use `fabCollector.storageStatus()` to view the selected backend, entry count, and write errors.
+- This release has been **tested offline only**; actual Fab/Chrome/Android storage behavior must be checked in your own logged-in browser before a large batch. Do not run an older collector concurrently in another tab, or it may repopulate stale localStorage data.
+
+### First run after migration
+
+1. Back up the prior version's JSON history and saved checkpoint before switching scripts.
+2. Reload the Fab page and load **only** v2.9.3. Wait for the `Migrated ... entries to IndexedDB` message (or inspect `fabCollector.storageStatus()`).
+3. Check the entry count against your exported history. Confirm `fabCollector.savedBatch()` still describes the interrupted batch.
+4. Only then click **Resume saved batch**; do not discard the checkpoint. Review any uncertain/pending items manually before retrying.
+5. If IndexedDB is unavailable, the older localStorage backend may be used with its original size limit. Do not attempt a multi-thousand-item job in this mode.
+
+---
 
 ### Parallel Direct Listing mode (v2.9.1)
 
-The **Direct** mode supports `directConcurrency` from 1 to 20 (default 4), controlled by **Parallel direct listings** in the panel. It sends separate, independently verified, zero-price `add-to-library` requests in bounded overlapping groups; it does **not** claim that a single multi-ID Bulk API exists. Bundle checkouts are always sequential. A prior write-ahead marker is kept for each Listing, and uncertain submissions are not replayed automatically. For cautious testing, begin with 4; 20 is experimental and may cause 429s, throttling, or additional uncertain results; the official server may limit throughput.
+The default **Direct** mode supports `directConcurrency` from 1 to 8 (default 4), controlled by **Parallel direct listings** in the panel. It sends separate, independently verified, zero-price `add-to-library` requests in bounded overlapping groups; it does **not** claim that a single multi-ID Bulk API exists. Bundle checkouts are always sequential. A prior write-ahead marker is kept for each Listing, and uncertain submissions are not replayed automatically. Start with 2–4 and monitor for 429s or errors; the official server may limit throughput.
 
-Example: `fabCollector.start({limit:200,autoScroll:true,mode:'direct',directConcurrency:20,includeBundles:true})`.
+Example: `fabCollector.start({limit:200,autoScroll:true,mode:'direct',directConcurrency:4,includeBundles:true})`.
 
 # Fab Batch Collector v2.9.0 — Desktop + Android
 
