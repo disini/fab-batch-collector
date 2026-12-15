@@ -1,8 +1,21 @@
+# Fab Batch Collector v2.9.2 — Adaptive Direct Rate Limiting (Desktop + Android)
+
+## What changed in v2.9.2
+
+- **Direct** mode now defaults to **4 concurrent Listings**, while retaining a configurable **1–20** upper bound. Setting 20 is an experiment, not a guaranteed service-safe rate.
+- The Collector explicitly handles **HTTP 429** responses: obeys `Retry-After` if supplied (otherwise waits **at least 60 seconds**), halves the *effective* concurrency, and serializes guarded retries to avoid a simultaneous second wave.
+- Following an explicit 429 rejection of a Listing POST, it writes `rate_limited` to history, waits, performs a **read-only ownership check**, and attempts **at most one** additional POST. A repeated 429 ends the batch as `rate-limited`, preserves its checkpoint and leaves the item eligible for later inspection. **Network timeouts/5xx/unknown POST outcomes are never automatically replayed.**
+- After **40 confirmed POST successes** without another 429, effective concurrency can grow by one up to the user-selected cap. Panel diagnostics display `Parallel effective/target`, `HTTP 429` count and cooldown time.
+- Bundle checkout remains serialized and still requires official zero-price verification. CAPTCHA is never solved automatically.
+- 94 offline checks passed; **live Fab throttle behavior is not verified**, and the server can impose other constraints. `accepted` means server acceptance, not independent Library verification.
+
+**Recovery:** Stay on the *same search URL* and use **Resume saved batch** after a rate-limited stop; do **not** discard your saved checkpoint or clear history. Previously uncertain or pending submissions remain protected. If there are many old `failed` entries from v2.9.1, review those before manually retrying—do not blindly resubmit unknown outcomes.
+
 ### Parallel Direct Listing mode (v2.9.1)
 
-The default **Direct** mode supports `directConcurrency` from 1 to 8 (default 4), controlled by **Parallel direct listings** in the panel. It sends separate, independently verified, zero-price `add-to-library` requests in bounded overlapping groups; it does **not** claim that a single multi-ID Bulk API exists. Bundle checkouts are always sequential. A prior write-ahead marker is kept for each Listing, and uncertain submissions are not replayed automatically. Start with 2–4 and monitor for 429s or errors; the official server may limit throughput.
+The **Direct** mode supports `directConcurrency` from 1 to 20 (default 4), controlled by **Parallel direct listings** in the panel. It sends separate, independently verified, zero-price `add-to-library` requests in bounded overlapping groups; it does **not** claim that a single multi-ID Bulk API exists. Bundle checkouts are always sequential. A prior write-ahead marker is kept for each Listing, and uncertain submissions are not replayed automatically. For cautious testing, begin with 4; 20 is experimental and may cause 429s, throttling, or additional uncertain results; the official server may limit throughput.
 
-Example: `fabCollector.start({limit:200,autoScroll:true,mode:'direct',directConcurrency:4,includeBundles:true})`.
+Example: `fabCollector.start({limit:200,autoScroll:true,mode:'direct',directConcurrency:20,includeBundles:true})`.
 
 # Fab Batch Collector v2.9.0 — Desktop + Android
 

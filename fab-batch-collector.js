@@ -1,5 +1,5 @@
 /**
- * Fab Batch Collector v2.9.1 — Desktop + Android (unofficial, experimental)
+ * Fab Batch Collector v2.9.2 — Desktop + Android (unofficial, experimental)
  * https://github.com/disini/fab-batch-collector
  * Adapted from Bathur's Fab Batch Add Enhanced:
  * https://gist.github.com/Bathur/4cc1ab17a2b09e706485eb95307ac73f
@@ -9,7 +9,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '2.9.1';
+  const VERSION = '2.9.2';
   const PREFIX = '[FabCollector]';
   const HISTORY_KEY = 'fab-batch-collector-v2.1-history';
   const V2_KEY = 'fab-batch-collector-v2';
@@ -54,7 +54,7 @@
     licenseCounts: { professional: 0, personal: 0, 'cc-by': 0 },
     bundlesCarted: 0, bundlesVerified: 0, bundlesSkipped: 0, bundleNeedsReview: 0,
     cartStatus: 'not-checked', lastCartCheck: null,
-    claimMode: 'direct', cartBatchSize: 25, cartStaged: 0, directConcurrency: 10,
+    claimMode: 'direct', cartBatchSize: 25, cartStaged: 0, directConcurrency: 4, adaptiveConcurrency: 4, rateLimitCount: 0, cooldownUntil: null, rateLimitedStopped: false,
     metrics: {listingMs:0, listingCount:0, cartMs:0, cartCount:0, checkoutUiMs:0},
     bundleRunner: 'idle', bundlesCheckoutPending: 0,
     captchaWaiting: false, captchaPhase: null, captchaStartedAt: null, captchaResolutions: 0,
@@ -67,6 +67,74 @@
   const history = {};
   const diagnostics = new Map();
   const NETWORK = { getRetries: 2, getDelayMs: [1500, 4000], probeMs: 30000, requestTimeoutMs: 30000 };
+  // Respect server rate limits. A received HTTP 429 is a definite rejection, not
+  // evidence that an ambiguous POST succeeded. Never automatically replay a POST.
+  const RATE_LIMIT_DEFAULT_MS = 60000;
+  const RATE_LIMIT_MAX_WAIT_MS = 30*60000;
+  let adaptiveConcurrency = 4;
+  let successfulPostStreak = 0;
+  let rateLimitRetryTail = Promise.resolve();
+  function queueRateLimitedRetry(fn) {
+    const job = rateLimitRetryTail.then(fn);
+    rateLimitRetryTail = job.then(()=>undefined,()=>undefined);
+    return job;
+  }
+  function parseRetryAfter(value, now=Date.now()) {
+    if (!value) return RATE_LIMIT_DEFAULT_MS;
+    const v=String(value).trim();
+    const sec=/^\d+$/.test(v) ? Number(v) : NaN;
+    if(Number.isFinite(sec)) return Math.max(1000,sec*1000);
+    const date=Date.parse(v);
+    return Number.isFinite(date) ? Math.max(1000,date-now) : RATE_LIMIT_DEFAULT_MS;
+  }
+  function noteRateLimit(res) {
+    state.rateLimitCount++;
+    successfulPostStreak=0;
+    const retryMs=parseRetryAfter(res.headers?.get?.('Retry-After'));
+    const waitMs=Math.max(RATE_LIMIT_DEFAULT_MS,retryMs);
+    const until=Date.now()+waitMs;
+    state.cooldownUntil=new Date(until).toISOString();
+    state.connection='rate-limited';
+    adaptiveConcurrency=Math.max(1,Math.floor(adaptiveConcurrency/2));
+    state.adaptiveConcurrency=adaptiveConcurrency;
+    state.lastNetworkIssue=`HTTP 429; server cooldown ${Math.ceil(waitMs/1000)}s`;
+    if(checkpoint) {checkpoint.rateLimit={until:state.cooldownUntil, concurrency:adaptiveConcurrency};saveCheckpoint();}
+    trace('warning','rate-limit',null,`${state.lastNetworkIssue}; parallel reduced to ${adaptiveConcurrency}`);
+    warn('HTTP 429: pausing submissions, reducing concurrency to',adaptiveConcurrency,
+      'and preserving the current checkpoint. Retry-After respected where supplied.');
+    refreshPanel();
+    return waitMs;
+  }
+  class RateLimitError extends Error {
+    constructor(waitMs){super('HTTP 429');this.name='RateLimitError';this.code=429;this.waitMs=waitMs;}
+  }
+  async function waitRateLimit() {
+    const until=Date.parse(state.cooldownUntil||'');
+    if(!Number.isFinite(until)||until<=Date.now()) {
+      if(state.connection==='rate-limited')state.connection='online';
+      state.cooldownUntil=null;
+      return;
+    }
+    if(until-Date.now()>RATE_LIMIT_MAX_WAIT_MS)
+      throw new RateLimitError(until-Date.now());
+    while(Date.now()<until) {
+      if(state.stop) throw new StoppedError();
+      await sleep(Math.min(1000,Math.max(1,until-Date.now())));
+    }
+    if(state.connection==='rate-limited')state.connection='online';
+    state.cooldownUntil=null;
+    refreshPanel();
+  }
+  function noteSuccessfulPost() {
+    successfulPostStreak++;
+    // Grow cautiously: only after 40 confirmed writes, never beyond the chosen cap.
+    if(successfulPostStreak>=40 && adaptiveConcurrency<state.directConcurrency) {
+      adaptiveConcurrency++;
+      state.adaptiveConcurrency=adaptiveConcurrency;
+      successfulPostStreak=0;
+      trace('info','parallel-increase',null,`Adaptive concurrency increased to ${adaptiveConcurrency}`);
+    }
+  }
   const MIN_BATCH = 1;
   const MAX_BATCH = 99999;
   const MAX_BUNDLES_IN_CART = 400; // Keep the Fab cart small; check out before collecting more.
@@ -114,7 +182,7 @@
   // Checkpoints contain public listing IDs, progress and selected settings, never
   // credentials, CSRF values, CAPTCHA responses, session cookies or tokens.
   function validCheckpoint(raw) {
-    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7','2.7.8','2.7.9','2.8.0','2.8.1','2.9.0',VERSION].includes(raw.version) && raw.options &&
+    return raw && ['2.7.4','2.7.5','2.7.6','2.7.7','2.7.8','2.7.9','2.8.0','2.8.1','2.9.0','2.9.1',VERSION].includes(raw.version) && raw.options &&
       Number.isInteger(raw.options.limit) && raw.options.limit >= MIN_BATCH &&
       raw.options.limit <= MAX_BATCH && Array.isArray(raw.queue) &&
       Array.isArray(raw.completed) && raw.stats &&
@@ -185,11 +253,11 @@
   function downloadDiagnostics() {
     const data={version:VERSION,at:new Date().toISOString(),checkpoint:savedBatch(),
       events:eventLog(),errors:Object.entries(history).filter(([,h])=>
-        ['failed','needs_review','checkout_uncertain','uncertain','captcha_waiting'].includes(h.result))
+        ['failed','rate_limited','needs_review','checkout_uncertain','uncertain','captcha_waiting'].includes(h.result))
         .map(([id,h])=>({id,...h}))};
     const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
     const link=document.createElement('a');link.href=url;
-    link.download='fab-collector-v2.8.1-diagnostics.json';link.click();
+    link.download='fab-collector-v2.9.2-diagnostics.json';link.click();
     setTimeout(()=>URL.revokeObjectURL(url),1500);
   }
 
@@ -226,7 +294,7 @@
       at: new Date().toISOString()
     };
     persist();
-    if (['failed','needs_review','checkout_uncertain','uncertain','captcha_waiting'].includes(result))
+    if (['failed','rate_limited','needs_review','checkout_uncertain','uncertain','captcha_waiting'].includes(result))
       trace(result==='captcha_waiting'?'info':'error','record',item,`${result}: ${note}`);
   }
   function csrf() {
@@ -490,8 +558,9 @@
     const timeout = setTimeout(() => controller.abort(), NETWORK.requestTimeoutMs);
     try {
       const res = await fetch(url, { credentials: 'include', ...opts, signal: controller.signal });
-      if ([401, 403, 429].includes(res.status)) {
-        triggerStop(); // Access or rate-limit error: do not retry or wait for recovery.
+      if (res.status===429) throw new RateLimitError(noteRateLimit(res));
+      if ([401,403].includes(res.status)) {
+        triggerStop(); // Authorization errors must not be automatically retried.
         throw new HttpError(res.status);
       }
       if (!res.ok && res.status !== 409) throw new HttpError(res.status);
@@ -516,6 +585,7 @@
   async function request(url, opts = {}) {
     const method = String(opts.method || 'GET').toUpperCase();
     if (method !== 'GET') {
+      await waitRateLimit();
       // POST may have reached the server even if the response is lost.
       // NEVER automatically retry a failed POST.
       try {
@@ -548,11 +618,17 @@
         await responsiveWait(NETWORK.getDelayMs[attempt - 1]);
       }
       try {
+        await waitRateLimit();
         const result = await fetchOnce(url, opts, 'GET');
         connectionRecovered();
         return result;
       } catch (e) {
         if (state.stop) throw e instanceof HttpError ? e : new StoppedError();
+        if(e instanceof RateLimitError) {
+          if(attempt===NETWORK.getRetries)throw e;
+          lastError=e;
+          continue;
+        }
         if (!temporaryGetError(e)) throw e; // HTTP 404/400 etc: do not network-loop.
         lastError = e;
         state.lastNetworkIssue = describeError(e);
@@ -578,6 +654,7 @@
       state.recoveryChecks++;
       refreshPanel();
       try {
+        await waitRateLimit();
         const result = await fetchOnce(url, opts, 'GET');
         connectionRecovered();
         return result;
@@ -799,17 +876,44 @@
     checkpointStep(item,'listing_pending',{tier:selected.tier});
     if(state.stop) throw new StoppedError();
     trace('info','listing-post-pending',item,'Write-ahead marker persisted');
-    const res = await request(`/i/listings/${item.id}/add-to-library`, {
-      method: 'POST', body: form,
-      headers: { Accept: 'application/json, text/plain, */*',
-        'X-CSRFToken': token, 'X-Requested-With': 'XMLHttpRequest' }
-    });
+    const claimUrl=`/i/listings/${item.id}/add-to-library`;
+    const claimOpts={method:'POST',body:form,
+      headers:{Accept:'application/json, text/plain, */*',
+        'X-CSRFToken':token,'X-Requested-With':'XMLHttpRequest'}};
+    let res;
+    try {
+      res=await request(claimUrl,claimOpts);
+    } catch(e) {
+      if(!(e instanceof RateLimitError))throw e;
+      // A definite HTTP 429 rejected this attempt. Respect the server cooldown,
+      // verify ownership READ-ONLY, then at most ONE re-attempt. Never auto-retry
+      // an ambiguous POST (timeout, lost connection, 5xx).
+      record(item,'rate_limited',`HTTP 429; cooling down until ${state.cooldownUntil}`,selected.tier,attribution);
+      checkpointStep(item,'rate_limited');
+      const retried=await queueRateLimitedRetry(async()=>{
+        await waitRateLimit();
+        if(state.stop)throw new StoppedError();
+        if(await ownershipState(item.id)) {
+          record(item,'already','Already owned after rate limit; no second POST',selected.tier,attribution);
+          return 'already';
+        }
+        record(item,'listing_pending','One guarded retry after explicit HTTP 429; write-ahead marker',selected.tier,attribution);
+        checkpointStep(item,'listing_pending',{tier:selected.tier});
+        trace('info','rate-limit-retry',item,'Explicit 429: one serialized retry after cooldown and ownership check');
+        const answer=await request(claimUrl,claimOpts); // A second 429 pauses the batch.
+        await sleep(750); // Avoid a simultaneous retry burst from the previous group.
+        return answer;
+      });
+      if(retried==='already')return 'already';
+      res=retried;
+    }
     if (res.status === 409) {
       state.already++;
       record(item, 'already', 'Server reported already in library', selected.tier, attribution);
       log('Already in library:', item.name);
       return 'already';
     }
+    noteSuccessfulPost();
     state.accepted++;
     state.licenseCounts[selected.tier] = (state.licenseCounts[selected.tier] || 0) + 1;
     record(item, 'accepted', selected.tier === 'cc-by'
@@ -2229,11 +2333,11 @@
   async function start({ limit = 1, delayMs = 3000, autoScroll = false,
     tier = 'professional', fallbackToPersonal = true,
     dryRun = false, retrySkipped = true, retryFailed = true, retryOnlyFailed = false, includeBundles = true, onlyBundles = false, resumeCheckpoint = false,
-    mode = 'direct', cartBatchSize = 25, directConcurrency = 10 } = {}) {
+    mode = 'direct', cartBatchSize = 25, directConcurrency = 4 } = {}) {
     if (state.running) return warn('A task is already running.');
     if(!['direct','cart','hybrid'].includes(mode)) throw Error('mode must be direct, cart, or hybrid');
     if(!Number.isInteger(cartBatchSize)||cartBatchSize<1||cartBatchSize>400) throw Error('cartBatchSize must be 1–400');
-    if (!Number.isInteger(directConcurrency) || directConcurrency < 1 || directConcurrency > 80) throw Error('directConcurrency must be 1–80');
+    if (!Number.isInteger(directConcurrency) || directConcurrency < 1 || directConcurrency > 20) throw Error('directConcurrency must be 1–20');
     if (!Number.isInteger(limit) || limit < MIN_BATCH || limit > MAX_BATCH)
       throw Error(`limit must be an integer between ${MIN_BATCH} and ${MAX_BATCH}`);
     if (!Number.isInteger(delayMs) || delayMs < 1500)
@@ -2261,7 +2365,11 @@
     if (includeBundles && mode==='direct' && !dryRun && !MOBILE) prepareBundleRunner();
     Object.assign(state, { running: true, paused: false, stop: false, lastError: null,
       connection: 'online', nextCheckAt: null, pendingNetworkResource: null,
-      batchLimit: limit, batchInspected: 0, claimMode:mode, cartBatchSize, cartStaged:0, directConcurrency });
+      batchLimit: limit, batchInspected: 0, claimMode:mode, cartBatchSize, cartStaged:0, directConcurrency, rateLimitedStopped:false });
+    adaptiveConcurrency=Math.min(directConcurrency,restored?.rateLimit?.concurrency||directConcurrency);
+    state.adaptiveConcurrency=adaptiveConcurrency;
+    if(restored?.rateLimit?.until && Date.parse(restored.rateLimit.until)>Date.now())
+      state.cooldownUntil=restored.rateLimit.until;
     refreshPanel();
     const defaults = { inspected:0, accepted:0, already:0, skipped:0, failed:0,
       uncertain:0, dryRuns:0, verified:0, carted:0, bundleReview:0 };
@@ -2403,7 +2511,7 @@
         // Every Listing still persists its own write-ahead history marker before POST.
         for (let next=0; next<todo.length;) {
           const first=todo[next];
-          const width=mode==='direct' && first.kind!=='bundle' ? directConcurrency : 1;
+          const width=mode==='direct' && first.kind!=='bundle' ? Math.min(directConcurrency,adaptiveConcurrency) : 1;
           const group=[];
           while (next<todo.length && group.length<width &&
                  (group.length===0 || (todo[next].kind!=='bundle' && first.kind!=='bundle'))) {
@@ -2459,7 +2567,24 @@
               return;
             }
             state.lastError = String(e?.message || e);
-            if (e instanceof UnknownPostResultError) {
+            if (e instanceof RateLimitError) {
+              // HTTP 429 explicitly rejected the operation; do not confuse with an
+              // ambiguous POST timeout. Do not auto-replay this write in this batch.
+              if (!dryRun) {
+                record(item,'rate_limited',
+                  `Server returned HTTP 429; next attempt requires a fresh ownership check after ${state.cooldownUntil||'cooldown'}`);
+                checkpointStep(item,'rate_limited');
+              }
+              // The final 429 did not complete this Listing. Do not consume
+              // one of the requested batch slots, especially for limit=1.
+              stats.inspected=Math.max(0,stats.inspected-1);
+              state.inspected=Math.max(0,state.inspected-1);
+              trace('warning','item-rate-limited',item,'Explicit 429, not submitted; resumable after cooldown');
+              warn('Server rate-limited:',item.name,'Pause this batch and resume later.');
+              state.rateLimitedStopped=true;state.stop=true;
+              processedThisSession.delete(itemKey);runSeen.delete(itemKey);
+              stats.failed++;state.failed++;
+            } else if (e instanceof UnknownPostResultError) {
               stats.uncertain++; state.uncertain++;
               if (!dryRun) record(item, history[itemKey]?.result==='cart_pending' ? 'cart_uncertain' :
                 item.kind === 'bundle' ? 'checkout_uncertain' : 'uncertain', state.lastError);
@@ -2493,7 +2618,8 @@
             }
           }
           if (!dryRun && checkpoint) {
-            checkpoint.completed=[...new Set([...checkpoint.completed,itemKey])];
+            if(history[itemKey]?.result!=='rate_limited')
+              checkpoint.completed=[...new Set([...checkpoint.completed,itemKey])];
             checkpoint.current=null;checkpoint.stats={...stats};saveCheckpoint();
           }
           state.activeBundleItem=null;
@@ -2527,7 +2653,7 @@
         state.connection = state.stop ? 'stopped' : state.connection;
         state.nextCheckAt = null;
       }
-      finishReason = state.stop ? 'stopped' : cartFull ? 'cart-ready' : stats.inspected>=limit ? 'target-reached' :
+      finishReason = state.stop ? (state.rateLimitedStopped ? 'rate-limited' : 'stopped') : cartFull ? 'cart-ready' : stats.inspected>=limit ? 'target-reached' :
         (finishReason || 'ended');
       const completedTarget = finishReason === 'target-reached';
       state.lastRun = { ...stats, limit, stopped: state.stop, finishReason, completedTarget,
@@ -2667,7 +2793,7 @@
     const url = URL.createObjectURL(new Blob([csv], { type:'text/csv;charset=utf-8' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'fab-collector-v2.9.0-history.csv';
+    a.download = 'fab-collector-v2.9.2-history.csv';
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
@@ -2769,13 +2895,14 @@
         ? 'Connection/proxy suspected unavailable; waiting for Fab GET recovery'
         : state.connection === 'retrying' ? 'Transient GET failure: retrying'
         : state.connection === 'checking' ? 'Checking Fab connection'
+        : state.connection === 'rate-limited' ? `HTTP 429 cooldown; ${Math.max(0,Math.ceil((Date.parse(state.cooldownUntil||'')-Date.now())/1000))}s remaining`
         : state.connection === 'stopped' ? 'Stopped' : 'Online / no active network error';
       network.textContent = `Network: ${hint}`;
-      network.style.color = ['offline','retrying','checking'].includes(state.connection) ? '#ffd27f' : '#a8e2b5';
+      network.style.color = ['offline','retrying','checking','rate-limited'].includes(state.connection) ? '#ffd27f' : '#a8e2b5';
     }
     if (retryDetails) {
       const secs = state.nextCheckAt ? Math.max(0, Math.ceil((state.nextCheckAt - Date.now()) / 1000)) : null;
-      retryDetails.textContent = `GET retries ${state.getRetries} · Recovery checks ${state.recoveryChecks} · Recoveries ${state.recoveries}` +
+      retryDetails.textContent = `Parallel ${state.adaptiveConcurrency}/${state.directConcurrency} · HTTP 429 ${state.rateLimitCount} · GET retries ${state.getRetries} · Recovery checks ${state.recoveryChecks} · Recoveries ${state.recoveries}` +
         (secs !== null ? ` · Next check ~${secs}s (or Check now)` : '') +
         (state.lastNetworkIssue ? ` · Last: ${state.lastNetworkIssue}` : '');
     }
@@ -2870,8 +2997,8 @@
     modeSelect.value='direct';modeSelect.style.cssText='background:#29384b;color:#fff;padding:5px;border-radius:5px';
     modeLabel.appendChild(modeSelect);
     const concurrencyLabel=document.createElement('label');concurrencyLabel.textContent='Parallel direct listings ';
-    const concurrencyInput=document.createElement('input');concurrencyInput.type='number';concurrencyInput.value='10';
-    concurrencyInput.min='1';concurrencyInput.max='80';concurrencyInput.step='1';
+    const concurrencyInput=document.createElement('input');concurrencyInput.type='number';concurrencyInput.value='4';
+    concurrencyInput.min='1';concurrencyInput.max='20';concurrencyInput.step='1';
     concurrencyInput.style.cssText='width:54px;background:#29384b;color:#fff;border-radius:5px;padding:5px';
     concurrencyLabel.appendChild(concurrencyInput);
     const cartSizeLabel=document.createElement('label');cartSizeLabel.textContent='Cart batch ';

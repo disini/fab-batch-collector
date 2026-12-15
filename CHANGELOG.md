@@ -1,3 +1,19 @@
+## v2.9.2 — Adaptive rate limiting and checkpoint-safe recovery
+
+- Set conservative Direct default to 4 (configurable 1–20), preserving parallel Listing processing.
+- Handle explicit 429 with `Retry-After`-aware cooldown (minimum 60 seconds), adaptive concurrency reduction, and serialized one-time POST retry after read-only ownership verification.
+- On repeated 429, stop cleanly with a `rate-limited` result; preserve item history and resumable checkpoint. Unknown POST results remain locked and are never automatically replayed.
+- Increase effective concurrency slowly after 40 confirmed Listing POST successes; display effective/max concurrency, rate-limit events and cooldown in the panel.
+- Keep Windows Console and Android Tampermonkey variants in sync. All documentation remains in English.
+- 94 offline simulation checks; no live Fab operations performed during testing.
+
+## v2.9.1 — 20-concurrency configuration update
+
+- Increased the Direct Listing concurrency validation and panel maximum from 8 to 20; default is now 20.
+- Updated both Windows Console and Android Tampermonkey builds, documentation, and tests.
+- No change to individual zero-price checks, POST handling, sequential Bundle checkout, or checkpoints.
+- A concurrency of 20 has not been verified against the live service; reduce the value if rate limits or errors occur.
+
 ## v2.9.1 — Parallel Direct Listing Collector
 
 - Default Direct mode processes up to 4 independent free Listings concurrently (configurable 1–8).
